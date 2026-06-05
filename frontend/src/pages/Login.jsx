@@ -126,7 +126,7 @@ function Login() {
               </div>
             </div>
             <h1 className="form-title login-title">Sign in</h1>
-            <p className="form-subtitle">Enter your phone number and OTP to continue.</p>
+            <p className="form-subtitle">Enter your phone number and OTP(111111) to continue.</p>
           </div>
 
           <div className="form-grid">
