@@ -56,3 +56,8 @@ Thumbs.db
 coverage/
 .nyc_output/
 *.pem
+# Hardhat reports
+blockchain/gas-report.txt
+blockchain/coverage.json
+blockchain/deployments/hardhat.json
+blockchain/deployments/localhost.json
