@@ -22,6 +22,7 @@ export default function TicketQR() {
     try {
       const { data } = await api.post(`/tickets/${tokenId}/qr`);
       setQr(data);
+      setSecondsLeft(data.ttlSeconds);
       setError("");
       timer.current = setTimeout(refresh, Math.max(5, data.ttlSeconds - REFRESH_MARGIN_SECONDS) * 1000);
     } catch (err) {
@@ -73,7 +74,7 @@ export default function TicketQR() {
           <div className="progress" aria-hidden="true">
             <span style={{ width: `${(secondsLeft / qr.ttlSeconds) * 100}%` }} />
           </div>
-          <p className="small muted" aria-live="polite">
+          <p className="small muted">
             Refreshes automatically. This code expires in {secondsLeft}s, so screenshots stop working.
           </p>
           <p className="small muted">Show this screen at the gate. Staff will scan it once and the ticket is burned on entry.</p>

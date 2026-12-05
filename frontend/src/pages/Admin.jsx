@@ -203,7 +203,7 @@ export default function Admin() {
         <h1>Organizer tools</h1>
         <p>Every change here is also written to the ticket contract, so these actions wait for a blockchain transaction.</p>
       </div>
-      <div className="grid">
+      <div className="grid grid-start">
         {isAdmin && <CreateEvent onCreated={events.reload} />}
         {events.loading && <Loading />}
         {events.error && <ErrorState message={events.error} onRetry={events.reload} />}

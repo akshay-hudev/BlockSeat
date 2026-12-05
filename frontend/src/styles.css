@@ -171,8 +171,11 @@ main {
 }
 @media (max-width: 880px) {
   .split {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
+}
+.grid-start {
+  align-items: start;
 }
 .page-header {
   margin-bottom: var(--space-5);
@@ -754,6 +757,37 @@ textarea.input {
   background: var(--color-danger-soft);
   border-color: var(--color-danger);
   color: var(--color-danger);
+}
+
+form > .alert,
+.card > .alert {
+  margin-bottom: var(--space-4);
+}
+fieldset {
+  margin: 0;
+  min-width: 0;
+}
+
+@media (max-width: 480px) {
+  .site-header {
+    position: static;
+  }
+  .card {
+    padding: var(--space-4);
+  }
+  h1 {
+    font-size: var(--text-2xl);
+  }
+  .seat-row-label {
+    width: 24px;
+  }
+  .seat-row-seats {
+    grid-template-columns: repeat(8, minmax(28px, 1fr));
+    flex: 1;
+  }
+  .seat {
+    min-width: 28px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

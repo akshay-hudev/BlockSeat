@@ -58,6 +58,15 @@ describe("gate admission", () => {
     expect(ticket.admission.admittedBy).toBe(staff.bstId);
   });
 
+  it("withdraws an open resale listing when the ticket is used", async () => {
+    const Listing = require("../models/Listing");
+    await h.api.post("/resale/listings").set(holder.auth).send({ tokenId: 1, price: 12000 }).expect(201);
+    const { token } = await qrFor(holder);
+    await admit(staff, token).expect(200);
+    const listing = await Listing.findOne({ tokenId: 1 }).lean();
+    expect(listing).toMatchObject({ status: "cancelled", active: false });
+  });
+
   it("makes double entry impossible, including with a fresh QR code", async () => {
     const { token } = await qrFor(holder);
     await admit(staff, token).expect(200);

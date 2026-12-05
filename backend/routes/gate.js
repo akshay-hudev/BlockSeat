@@ -2,6 +2,7 @@
 const express = require("express");
 const Ticket = require("../models/Ticket");
 const Event = require("../models/Event");
+const Listing = require("../models/Listing");
 const errors = require("../lib/errors");
 const validate = require("../middleware/validate");
 const { admitSchema } = require("../schemas/gateSchema");
@@ -69,6 +70,11 @@ module.exports = ({ auth, chain, qrTokens, limiters }) => {
           "admission.txHash": txHash,
         },
       }
+    );
+    // A used ticket can no longer be sold; withdraw any open listing for it.
+    await Listing.updateMany(
+      { tokenId: ticket.tokenId, active: true, status: "listed" },
+      { $set: { status: "cancelled", active: false, failureReason: "ticket used at the gate" } }
     );
     const event = await Event.findOne({ eventId: ticket.eventId }).select("name").lean();
     req.log.info({ tokenId: ticket.tokenId, gate: req.user.bstId }, "ticket admitted");

@@ -37,14 +37,20 @@ export default function SeatMap({ seats, selected, onToggle, maxSelectable }) {
         {sections.map((section) => {
           const rows = [...section.rows.entries()];
           const sample = rows[0][1][0];
-          const available = rows.flatMap(([, list]) => list).filter((s) => s.available).length;
+          const sectionSeats = rows.flatMap(([, list]) => list);
+          const available = sectionSeats.filter((s) => s.available).length;
+          const prices = sectionSeats.map((s) => s.price);
+          const low = Math.min(...prices);
+          const high = Math.max(...prices);
           return (
             <section className="seat-section" key={section.name} aria-labelledby={`section-${section.name}`}>
               <div className="seat-section-header">
                 <h3 id={`section-${section.name}`}>
                   {section.name} stand <span className="muted small">· {sample.category.replace(" (concession)", "")}</span>
                 </h3>
-                <span className="small muted">{available} available</span>
+                <span className="small muted">
+                  {low === high ? rupees(low) : `${rupees(low)} to ${rupees(high)}`} · {available} available
+                </span>
               </div>
               {rows.map(([row, rowSeats]) => (
                 <div className="seat-row" key={row} role="group" aria-label={`Row ${row}, ${rupees(rowSeats[0].price)} per seat${rowSeats[0].resellable ? "" : ", non-transferable"}`}>
