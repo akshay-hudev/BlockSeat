@@ -1,61 +1,54 @@
+# Render blueprint for the API. Secrets are entered in the Render dashboard (sync: false).
 services:
   - type: web
-    name: blockseat-backend
+    name: blockseat-api
     runtime: node
     rootDir: backend
     plan: free
-    buildCommand: npm install
+    buildCommand: npm ci --omit=dev
     startCommand: npm start
-    healthCheckPath: /health
-    autoDeploy: true
+    healthCheckPath: /ready
+    autoDeploy: false
     envVars:
       - key: NODE_VERSION
-        value: 20
+        value: 22
       - key: NODE_ENV
         value: production
+      - key: TRUST_PROXY_HOPS
+        value: 1
       - key: CORS_ORIGINS
         sync: false
       - key: MONGO_URI
         sync: false
       - key: JWT_SECRET
         sync: false
-      - key: MASTER_ENCRYPTION_KEY
+      - key: QR_TOKEN_SECRET
         sync: false
-      - key: POLYGON_RPC_URL
+      - key: QUEUE_PASS_SECRET
         sync: false
+      - key: OTP_HMAC_SECRET
+        sync: false
+      - key: WALLET_ENCRYPTION_KEY
+        sync: false
+      - key: OTP_PROVIDER
+        sync: false
+      - key: BOOTSTRAP_ADMIN_PHONES
+        sync: false
+      - key: CHAIN_RPC_URL
+        sync: false
+      - key: CHAIN_ID
+        value: 80002
       - key: CONTRACT_ADDRESS
         sync: false
-      - key: ADMIN_PRIVATE_KEY
+      - key: OPERATOR_PRIVATE_KEY
         sync: false
+      - key: GATE_PRIVATE_KEY
+        sync: false
+      - key: BLOCK_EXPLORER_URL
+        value: https://amoy.polygonscan.com
       - key: RAZORPAY_KEY_ID
         sync: false
       - key: RAZORPAY_KEY_SECRET
         sync: false
-      - key: ADMIN_USER
-        sync: false
-      - key: ADMIN_PASSWORD
-        sync: false
-      - key: ADMIN_JWT_SECRET
-        sync: false
-      - key: CAPTCHA_ENABLED
-        sync: false
-      - key: TURNSTILE_SECRET_KEY
-        sync: false
-      - key: REDIS_URL
-        sync: false
-      - key: QUEUE_PASS_SECRET
-        sync: false
-      - key: QUEUE_MAX_ACTIVE_CHECKOUTS
-        sync: false
-      - key: QUEUE_JOIN_RATE_LIMIT
-        sync: false
-      - key: QUEUE_STATUS_RATE_LIMIT
-        sync: false
-      - key: QUEUE_PASS_TTL_SECONDS
-        sync: false
-      - key: QUEUE_WAIT_TTL_SECONDS
-        sync: false
-      - key: QUEUE_STATUS_MIN_POLL_MS
-        sync: false
-      - key: TOTP_ISSUER
+      - key: RAZORPAY_WEBHOOK_SECRET
         sync: false
