@@ -1,209 +1,63 @@
-// Auth routes implement phone OTP login and JWT issuance with backend-logged OTPs.
+// Phone login: request a one-time code, then exchange it for a session token. A first login
+// creates the account and its custodial wallet.
 const express = require("express");
-const bcrypt = require("bcryptjs");
-const jwt = require("jsonwebtoken");
 const User = require("../models/User");
-const OTP = require("../models/OTP");
-const { createWallet, encryptKey } = require("../utils/walletManager");
-const { logger } = require("../config/logger");
-const { verifyCaptcha } = require("../config/captcha");
-const { authLimiter } = require("../middleware/rateLimiter");
 const validate = require("../middleware/validate");
-const { sendOtpSchema, verifyOtpSchema, resendOtpSchema } = require("../schemas/authSchema");
-const { sendOtp, initializeSmsClient } = require("../config/sms");
+const errors = require("../lib/errors");
+const { nextSequence } = require("../lib/sequence");
+const { verifyCaptcha } = require("../config/captcha");
+const { requestOtpSchema, verifyOtpSchema } = require("../schemas/authSchema");
 
-const router = express.Router();
-const STATIC_OTP = "111111";
-const OTP_EXPIRY_MINUTES = 5;
-const MAX_OTP_ATTEMPTS = 5;
+module.exports = ({ config, auth, otp, wallets, limiters }) => {
+  const router = express.Router();
 
-// Initialize local OTP logger on startup.
-initializeSmsClient();
-
-const generateBstId = async () => {
-  const year = new Date().getFullYear();
-  const count = await User.countDocuments();
-  return `BST-${year}-${String(count + 1).padStart(5, "0")}`;
-};
-
-router.post("/send-otp", authLimiter, validate(sendOtpSchema), async (req, res) => {
-  try {
-    const { phone, captchaToken } = req.body;
-
-    // Verify CAPTCHA
-    const captcha = await verifyCaptcha({
-      token: captchaToken,
-      remoteIp: req.ip,
-    });
-    if (!captcha.ok) {
-      return res.status(400).json({ message: "CAPTCHA verification failed. Please try again." });
+  router.post(
+    "/otp/request",
+    limiters.otpRequestPerIp,
+    validate(requestOtpSchema),
+    limiters.otpRequest,
+    async (req, res) => {
+      const { phone, captchaToken } = req.valid.body;
+      if (config.captchaEnabled) {
+        const captcha = await verifyCaptcha({ token: captchaToken, remoteIp: req.ip });
+        if (!captcha.ok) throw errors.badRequest("CAPTCHA verification failed", undefined, "CAPTCHA_FAILED");
+      }
+      const result = await otp.request(phone);
+      res.status(202).json({ message: "Code sent", phoneHint: `+91 ******${phone.slice(-4)}`, ...result });
     }
+  );
 
-    // Generate OTP
-    const otp = STATIC_OTP;
-    const otpHash = await bcrypt.hash(otp, 10);
-    const expiresAt = new Date(Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000);
+  router.post("/otp/verify", validate(verifyOtpSchema), limiters.otpVerify, async (req, res) => {
+    const { phone, code } = req.valid.body;
+    await otp.verify(phone, code);
 
-    // Clear any existing OTP for this phone
-    await OTP.deleteMany({ phone });
-
-    // Log OTP in the backend instead of sending it externally.
-    const smsResult = await sendOtp(`+91${phone}`, otp);
-
-    // Store OTP in database
-    await OTP.create({
-      phone,
-      otpHash,
-      expiresAt,
-      messageSid: smsResult.messageSid || null,
-      isMock: smsResult.isMock || false
-    });
-
-    logger.info(`OTP prepared successfully for ${phone}. Active OTP: ${otp}`);
-
-    return res.json({
-      message: "OTP sent successfully to your phone",
-      phoneHint: `+91${phone.slice(0, 2)}****${phone.slice(-2)}`
-    });
-  } catch (error) {
-    logger.error(`Failed to send OTP: ${error.message}`);
-    return res.status(500).json({
-      message: "Failed to send OTP",
-      error: process.env.NODE_ENV === "production" ? undefined : error.message
-    });
-  }
-});
-
-router.post("/verify-otp", authLimiter, validate(verifyOtpSchema), async (req, res) => {
-  try {
-    const { phone, otp } = req.body;
-
-    // Find OTP record
-    const otpRecord = await OTP.findOne({ phone });
-
-    if (!otpRecord) {
-      return res.status(400).json({ message: "OTP not found. Please request a new OTP." });
-    }
-
-    // Check expiration
-    if (new Date() > otpRecord.expiresAt) {
-      await OTP.deleteOne({ _id: otpRecord._id });
-      return res.status(400).json({ message: "OTP has expired. Please request a new OTP." });
-    }
-
-    // Check attempt limit
-    if (otpRecord.attempts >= MAX_OTP_ATTEMPTS) {
-      await OTP.deleteOne({ _id: otpRecord._id });
-      return res.status(429).json({
-        message: `Too many failed attempts. Please request a new OTP.`
-      });
-    }
-
-    // Verify OTP
-    const providedOtp = String(otp);
-    const validStoredOtp = await bcrypt.compare(providedOtp, otpRecord.otpHash);
-    const valid = validStoredOtp;
-
-    if (!valid) {
-      // Increment attempts
-      otpRecord.attempts += 1;
-      otpRecord.lastAttemptAt = new Date();
-      await otpRecord.save();
-
-      const remainingAttempts = MAX_OTP_ATTEMPTS - otpRecord.attempts;
-      return res.status(400).json({
-        message: `Invalid OTP. ${remainingAttempts} attempt${remainingAttempts !== 1 ? "s" : ""} remaining.`
-      });
-    }
-
-    // OTP verified successfully - delete it
-    await OTP.deleteOne({ _id: otpRecord._id });
-
-    // Find or create user
     let user = await User.findOne({ phone });
+    let isNewUser = false;
     if (!user) {
-      const wallet = createWallet();
+      const wallet = wallets.createWallet();
+      const seq = await nextSequence("bstId");
       user = await User.create({
         phone,
-        bstId: await generateBstId(),
+        bstId: `BST-${new Date().getFullYear()}-${String(seq).padStart(5, "0")}`,
         walletAddress: wallet.address,
-        encryptedPrivateKey: encryptKey(wallet.privateKey)
+        encryptedPrivateKey: wallet.encryptedPrivateKey,
       });
-      logger.info(`New user created: ${user.bstId} (${phone})`);
-    } else {
-      logger.info(`User logged in: ${user.bstId} (${phone})`);
+      isNewUser = true;
     }
-
-    // Generate JWT token
-    const token = jwt.sign(
-      { bstId: user.bstId, walletAddress: user.walletAddress, phone: user.phone },
-      process.env.JWT_SECRET,
-      { expiresIn: "7d" }
-    );
-
-    return res.json({
-      message: "OTP verified successfully",
-      token,
-      bstId: user.bstId,
-      walletAddress: user.walletAddress,
-      isNewUser: !user.createdAt // Approximation - user was just created
-    });
-  } catch (error) {
-    logger.error(`OTP verification failed: ${error.message}`);
-    return res.status(500).json({
-      message: "OTP verification failed",
-      error: process.env.NODE_ENV === "production" ? undefined : error.message
-    });
-  }
-});
-
-// Resend OTP endpoint
-router.post("/resend-otp", authLimiter, validate(resendOtpSchema), async (req, res) => {
-  try {
-    const { phone, captchaToken } = req.body;
-
-    // Verify CAPTCHA
-    const captcha = await verifyCaptcha({
-      token: captchaToken,
-      remoteIp: req.ip,
-    });
-    if (!captcha.ok) {
-      return res.status(400).json({ message: "CAPTCHA verification failed. Please try again." });
+    if (config.bootstrapAdminPhones.includes(phone) && !user.roles.includes("admin")) {
+      user.roles.push("admin");
+      await user.save();
     }
+    req.log.info({ bstId: user.bstId, isNewUser }, "user signed in");
 
-    // Delete existing OTP
-    await OTP.deleteMany({ phone });
-
-    // Generate new OTP
-    const otp = STATIC_OTP;
-    const otpHash = await bcrypt.hash(otp, 10);
-    const expiresAt = new Date(Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000);
-
-    // Log OTP in the backend instead of sending it externally.
-    const smsResult = await sendOtp(`+91${phone}`, otp);
-
-    // Store OTP in database
-    await OTP.create({
-      phone,
-      otpHash,
-      expiresAt,
-      messageSid: smsResult.messageSid || null,
-      isMock: smsResult.isMock || false
+    res.json({
+      token: auth.issueToken(user),
+      user: { bstId: user.bstId, walletAddress: user.walletAddress, roles: user.roles },
+      isNewUser,
     });
+  });
 
-    logger.info(`OTP re-issued for ${phone}. Active OTP: ${otp}`);
+  router.get("/me", auth.requireAuth, (req, res) => res.json({ user: req.user }));
 
-    return res.json({
-      message: "OTP resent successfully to your phone",
-      phoneHint: `+91${phone.slice(0, 2)}****${phone.slice(-2)}`
-    });
-  } catch (error) {
-    logger.error(`Failed to resend OTP: ${error.message}`);
-    return res.status(500).json({
-      message: "Failed to resend OTP",
-      error: process.env.NODE_ENV === "production" ? undefined : error.message
-    });
-  }
-});
-
-module.exports = router;
+  return router;
+};

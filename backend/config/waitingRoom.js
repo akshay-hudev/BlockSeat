@@ -2,13 +2,15 @@
 const crypto = require("crypto");
 const jwt = require("jsonwebtoken");
 const { createClient } = require("redis");
+const { logger } = require("./logger");
 
 const QUEUE_SCOPE = "checkout";
 const MAX_ACTIVE_PASSES = Number(process.env.QUEUE_MAX_ACTIVE_CHECKOUTS || 25);
 const PASS_TTL_SECONDS = Number(process.env.QUEUE_PASS_TTL_SECONDS || 180);
 const WAIT_TTL_SECONDS = Number(process.env.QUEUE_WAIT_TTL_SECONDS || 1800);
 const STATUS_MIN_POLL_MS = Number(process.env.QUEUE_STATUS_MIN_POLL_MS || 1500);
-const QUEUE_PASS_SECRET = process.env.QUEUE_PASS_SECRET || process.env.JWT_SECRET;
+// Required and validated at startup by config/env.js; queue passes never share the login JWT secret.
+const QUEUE_PASS_SECRET = process.env.QUEUE_PASS_SECRET;
 const memory = {
   active: new Map(),
   waiting: [],
@@ -17,6 +19,7 @@ const memory = {
 };
 
 let redisClientPromise = null;
+let warnedNoRedis = false;
 
 const queuePrefix = (scope) => `blockseat:queue:${scope}`;
 const activeKey = (scope) => `${queuePrefix(scope)}:active`;
@@ -32,20 +35,23 @@ const buildQueueToken = (bstId, queueId, scope = QUEUE_SCOPE) =>
 
 const getRedisClient = async () => {
   if (!process.env.REDIS_URL) {
-    console.warn("[BlockSeat] REDIS_URL not configured, using in-memory waiting room.");
+    if (!warnedNoRedis) {
+      warnedNoRedis = true;
+      logger.warn("REDIS_URL not configured; using the in-memory waiting room (single instance only)");
+    }
     return null;
   }
 
   if (!redisClientPromise) {
     const client = createClient({ url: process.env.REDIS_URL });
     client.on("error", (error) => {
-      console.warn(`[BlockSeat] Redis error: ${error.message}`);
+      logger.warn({ err: error }, "Redis error");
     });
     redisClientPromise = client
       .connect()
       .then(() => client)
       .catch((error) => {
-        console.warn(`[BlockSeat] Redis unavailable, using in-memory waiting room: ${error.message}`);
+        logger.warn({ err: error }, "Redis unavailable; using the in-memory waiting room");
         return null;
       });
   }

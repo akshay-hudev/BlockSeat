@@ -1,32 +1,41 @@
-// Retry wrapper for blockchain transactions with exponential backoff.
+// Sends a transaction with bounded retries, without ever applying an operation twice.
+//
+// Before every attempt the caller-supplied `isAlreadyApplied` reads on-chain state (token issued,
+// payment reference used, ticket burned). If an earlier attempt landed after we gave up on it,
+// the operation is reported as done instead of being sent again. The contract also rejects
+// duplicates, so even a lost race cannot double-mint or double-transfer; it can only waste gas.
 const { logger } = require("../config/logger");
 
-async function sendWithRetry(txFn, { retries = 3, baseDelay = 1000, label = "tx" } = {}) {
+const RETRYABLE_CODES = new Set(["NETWORK_ERROR", "SERVER_ERROR", "TIMEOUT", "NONCE_EXPIRED", "REPLACEMENT_UNDERPRICED"]);
+
+const isRetryable = (error) =>
+  RETRYABLE_CODES.has(error?.code) || /nonce too low|replacement transaction underpriced/i.test(error?.message || "");
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function sendWithRetry(send, { isAlreadyApplied, retries = 3, baseDelayMs = 1000, label = "tx" } = {}) {
   let lastError;
-  for (let attempt = 1; attempt <= retries; attempt++) {
+  for (let attempt = 1; attempt <= retries; attempt += 1) {
+    if (isAlreadyApplied && (await isAlreadyApplied())) {
+      logger.info({ label, attempt }, "chain operation already applied; not sending");
+      return { alreadyApplied: true, txHash: null };
+    }
     try {
-      const tx = await txFn();
+      const tx = await send();
       const receipt = await tx.wait();
-      return { tx, receipt };
+      return { alreadyApplied: false, txHash: receipt?.hash ?? tx.hash };
     } catch (error) {
       lastError = error;
-      const isRetryable =
-        error.code === "NONCE_EXPIRED" ||
-        error.code === "REPLACEMENT_UNDERPRICED" ||
-        error.code === "SERVER_ERROR" ||
-        error.code === "TIMEOUT" ||
-        error.code === "NETWORK_ERROR" ||
-        (error.message && error.message.includes("nonce"));
-      if (!isRetryable || attempt === retries) {
-        logger.error(`${label} failed after ${attempt} attempt(s): ${error.message}`);
+      if (!isRetryable(error) || attempt === retries) {
+        logger.error({ label, attempt, code: error.code, revert: error.revert?.name }, "chain operation failed");
         throw error;
       }
-      const delay = baseDelay * Math.pow(2, attempt - 1);
-      logger.warn(`${label} attempt ${attempt} failed, retrying in ${delay}ms: ${error.message}`);
-      await new Promise((r) => setTimeout(r, delay));
+      const delay = baseDelayMs * 2 ** (attempt - 1);
+      logger.warn({ label, attempt, code: error.code, delay }, "chain operation failed; retrying");
+      await sleep(delay);
     }
   }
   throw lastError;
 }
 
-module.exports = { sendWithRetry };
+module.exports = { sendWithRetry, isRetryable };

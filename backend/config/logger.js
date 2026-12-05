@@ -1,24 +1,49 @@
-// Structured logger using winston with HTTP request logging via morgan.
-const winston = require("winston");
-const morgan = require("morgan");
+// Structured JSON logging. Request logs carry a request id that is echoed in the
+// x-request-id response header and in every error body.
+const crypto = require("crypto");
+const pino = require("pino");
+const pinoHttp = require("pino-http");
 
-const isProduction = process.env.NODE_ENV === "production";
+const defaultLevel = process.env.LOG_LEVEL || (process.env.NODE_ENV === "test" ? "silent" : "info");
 
-const logger = winston.createLogger({
-  level: isProduction ? "info" : "debug",
-  format: isProduction
-    ? winston.format.combine(winston.format.timestamp(), winston.format.json())
-    : winston.format.combine(
-        winston.format.colorize(),
-        winston.format.timestamp({ format: "HH:mm:ss" }),
-        winston.format.printf(({ timestamp, level, message }) => `${timestamp} ${level}: ${message}`)
-      ),
-  transports: [new winston.transports.Console()]
+const logger = pino({
+  level: defaultLevel,
+  base: { service: "blockseat-api" },
+  timestamp: pino.stdTimeFunctions.isoTime,
+  redact: {
+    paths: [
+      "req.headers.authorization",
+      "req.headers.cookie",
+      "req.headers[\"x-blockseat-queue-pass\"]",
+      "*.otp",
+      "*.code",
+      "*.privateKey",
+      "*.encryptedPrivateKey",
+    ],
+    censor: "[redacted]",
+  },
 });
 
-// Morgan stream that writes to winston instead of stdout.
-const httpLogger = morgan(isProduction ? "combined" : "dev", {
-  stream: { write: (msg) => logger.info(msg.trimEnd()) }
+const REQUEST_ID_PATTERN = /^[\w-]{8,64}$/;
+
+const httpLogger = pinoHttp({
+  logger,
+  genReqId(req, res) {
+    const incoming = req.headers["x-request-id"];
+    const id = typeof incoming === "string" && REQUEST_ID_PATTERN.test(incoming) ? incoming : crypto.randomUUID();
+    res.setHeader("x-request-id", id);
+    return id;
+  },
+  customLogLevel(req, res, err) {
+    if (err || res.statusCode >= 500) return "error";
+    if (res.statusCode >= 400) return "warn";
+    return "info";
+  },
+  autoLogging: { ignore: (req) => req.url === "/health" },
+  serializers: {
+    req: (req) => ({ id: req.id, method: req.method, url: req.url }),
+    res: (res) => ({ statusCode: res.statusCode }),
+  },
 });
 
 module.exports = { logger, httpLogger };

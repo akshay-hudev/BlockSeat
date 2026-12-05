@@ -1,18 +1,6 @@
+// Event metadata and the resale policy mirrored from the contract. Seats live in their own
+// collection so a seat hold updates one small document instead of the whole event.
 const mongoose = require("mongoose");
-
-const seatSchema = new mongoose.Schema(
-  {
-    seatId: { type: String, required: true },
-    row: { type: String, required: true },
-    stand: { type: String, required: true },
-    section: { type: String },
-    category: { type: String },
-    price: { type: Number, required: true },
-    isTaken: { type: Boolean, default: false },
-    seatType: { type: String, enum: ["normal", "yellow"], default: "normal" }
-  },
-  { _id: false }
-);
 
 const eventSchema = new mongoose.Schema(
   {
@@ -21,9 +9,19 @@ const eventSchema = new mongoose.Schema(
     date: { type: Date, required: true },
     venue: { type: String, required: true },
     totalSeats: { type: Number, required: true },
-    seats: [seatSchema]
+    resaleCapBps: { type: Number, required: true, min: 10_000, max: 20_000 },
+    resaleOpen: { type: Boolean, default: true },
+    maxPerWallet: { type: Number, required: true, min: 1, max: 10 },
+    organizerBstIds: { type: [String], default: [] },
+    chain: {
+      status: { type: String, enum: ["pending", "created"], default: "pending" },
+      eventKey: { type: String },
+      txHash: { type: String },
+    },
   },
   { timestamps: true }
 );
+
+eventSchema.index({ date: 1 });
 
 module.exports = mongoose.model("Event", eventSchema);

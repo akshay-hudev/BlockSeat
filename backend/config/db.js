@@ -1,15 +1,18 @@
-// This module initializes and exports MongoDB connection logic.
+// MongoDB connection. Index builds run at startup (autoIndex) so the unique constraints the
+// application relies on (seat per event, token id, one active listing per ticket) always exist.
 const mongoose = require("mongoose");
 const { logger } = require("./logger");
 
-const connectDB = async () => {
-  try {
-    await mongoose.connect(process.env.MONGO_URI);
-    logger.info("MongoDB connected");
-  } catch (error) {
-    logger.error(`MongoDB connection error: ${error.message}`);
-    process.exit(1);
-  }
-};
+mongoose.set("strictQuery", true);
 
-module.exports = connectDB;
+async function connectDB(uri) {
+  await mongoose.connect(uri, { serverSelectionTimeoutMS: 10_000 });
+  await mongoose.connection.syncIndexes();
+  logger.info("MongoDB connected");
+}
+
+async function disconnectDB() {
+  await mongoose.disconnect();
+}
+
+module.exports = { connectDB, disconnectDB };

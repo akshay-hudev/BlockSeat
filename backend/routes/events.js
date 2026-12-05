@@ -1,57 +1,93 @@
-// Event routes expose seat maps for booking UI.
+// Public event discovery and seat maps, plus the organizer's resale-policy control.
 const express = require("express");
 const Event = require("../models/Event");
+const Seat = require("../models/Seat");
+const errors = require("../lib/errors");
 const validate = require("../middleware/validate");
-const { eventIdParamSchema } = require("../schemas/eventSchema");
-const { buildSectionSummary } = require("../utils/stadiumLayout");
+const { eventIdParamSchema, resalePolicySchema } = require("../schemas/eventSchema");
 
-const router = express.Router();
-
-router.get("/", async (req, res) => {
-  try {
-    const events = await Event.find({})
-      .sort({ date: 1 })
-      .select("eventId name date venue totalSeats seats")
-      .lean();
-
-    return res.json(events.map((event) => ({
-      eventId: event.eventId,
-      name: event.name,
-      date: event.date,
-      venue: event.venue,
-      totalSeats: event.totalSeats,
-      minPrice: Array.isArray(event.seats) && event.seats.length
-        ? Math.min(...event.seats.map((seat) => Number(seat.price) || 0))
-        : 0,
-      maxPrice: Array.isArray(event.seats) && event.seats.length
-        ? Math.max(...event.seats.map((seat) => Number(seat.price) || 0))
-        : 0,
-      availableSeats: Array.isArray(event.seats)
-        ? event.seats.filter((seat) => !seat.isTaken).length
-        : 0,
-      sections: buildSectionSummary(event.seats || []),
-    })));
-  } catch (error) {
-    return res.status(500).json({ message: "Failed to fetch events", error: error.message });
-  }
+const publicEvent = (event, stats) => ({
+  eventId: event.eventId,
+  name: event.name,
+  date: event.date,
+  venue: event.venue,
+  totalSeats: event.totalSeats,
+  onSale: event.chain?.status === "created" && new Date(event.date) > new Date(),
+  resale: { capBps: event.resaleCapBps, open: event.resaleOpen },
+  maxPerWallet: event.maxPerWallet,
+  ...(stats && {
+    availableSeats: stats.available,
+    minPrice: stats.minPrice,
+    maxPrice: stats.maxPrice,
+  }),
 });
 
-router.get("/:id/seats", validate(eventIdParamSchema, "params"), async (req, res) => {
-  try {
-    const event = await Event.findOne({ eventId: req.params.id });
-    if (!event) return res.status(404).json({ message: "Event not found" });
+module.exports = ({ auth, events }) => {
+  const router = express.Router();
 
-    return res.json({
-      eventId: event.eventId,
-      name: event.name,
-      date: event.date,
-      venue: event.venue,
-      sections: buildSectionSummary(event.seats || []),
-      seats: event.seats
+  router.get("/", async (req, res) => {
+    const list = await Event.find({}).sort({ date: 1 }).lean();
+    const now = new Date();
+    const stats = await Seat.aggregate([
+      { $match: { eventId: { $in: list.map((e) => e.eventId) } } },
+      {
+        $group: {
+          _id: "$eventId",
+          minPrice: { $min: "$price" },
+          maxPrice: { $max: "$price" },
+          available: {
+            $sum: {
+              $cond: [
+                { $or: [{ $eq: ["$status", "available"] }, { $and: [{ $eq: ["$status", "held"] }, { $lte: ["$holdExpiresAt", now] }] }] },
+                1,
+                0,
+              ],
+            },
+          },
+        },
+      },
+    ]);
+    const byId = new Map(stats.map((s) => [s._id, s]));
+    res.json({ events: list.map((event) => publicEvent(event, byId.get(event.eventId) || { available: 0, minPrice: 0, maxPrice: 0 })) });
+  });
+
+  router.get("/:eventId", validate(eventIdParamSchema, "params"), async (req, res) => {
+    const event = await Event.findOne({ eventId: req.valid.params.eventId }).lean();
+    if (!event) throw errors.notFound("Event not found");
+    const now = new Date();
+    const seats = await Seat.find({ eventId: event.eventId }).sort({ section: 1, row: 1 }).lean();
+    res.json({
+      event: publicEvent(event),
+      seats: seats.map((seat) => ({
+        seatId: seat.seatId,
+        row: seat.row,
+        section: seat.section,
+        category: seat.category,
+        price: seat.price,
+        resellable: seat.resellable,
+        available: seat.status === "available" || (seat.status === "held" && seat.holdExpiresAt <= now),
+      })),
     });
-  } catch (error) {
-    return res.status(500).json({ message: "Failed to fetch seats", error: error.message });
-  }
-});
+  });
 
-module.exports = router;
+  router.patch(
+    "/:eventId/resale-policy",
+    auth.requireAuth,
+    validate(eventIdParamSchema, "params"),
+    validate(resalePolicySchema),
+    async (req, res) => {
+      const { eventId } = req.valid.params;
+      const event = await Event.findOne({ eventId }).lean();
+      if (!event) throw errors.notFound("Event not found");
+      const isOrganizer = req.user.roles.includes("organizer") && event.organizerBstIds.includes(req.user.bstId);
+      if (!isOrganizer && !req.user.roles.includes("admin")) {
+        throw errors.forbidden("Only this event's organizer can change its resale policy");
+      }
+      const updated = await events.updateResalePolicy(eventId, req.valid.body);
+      req.log.info({ eventId, ...req.valid.body, by: req.user.bstId }, "resale policy updated");
+      res.json({ event: publicEvent(updated) });
+    }
+  );
+
+  return router;
+};
