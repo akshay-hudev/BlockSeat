@@ -23,9 +23,10 @@ function createSender(signer) {
   return { address: signer.address, send };
 }
 
-function createChainService({ rpcUrl, chainId, contractAddress, operatorPrivateKey, gatePrivateKey }) {
+/** `provider` may be injected (the contract integration test passes Hardhat's in-process network). */
+function createChainService({ rpcUrl, chainId, contractAddress, operatorPrivateKey, gatePrivateKey, provider: injected }) {
   const network = ethers.Network.from(chainId);
-  const provider = new ethers.JsonRpcProvider(rpcUrl, network, { staticNetwork: network });
+  const provider = injected || new ethers.JsonRpcProvider(rpcUrl, network, { staticNetwork: network });
   const operatorWallet = new ethers.Wallet(operatorPrivateKey, provider);
   const operator = createSender(operatorWallet);
   const gate =
@@ -124,7 +125,21 @@ function createChainService({ rpcUrl, chainId, contractAddress, operatorPrivateK
   };
 }
 
-/** Name of the contract custom error behind a failed call, if any. */
-const revertName = (error) => error?.revert?.name || null;
+const contractInterface = new ethers.Interface(abi);
+
+/**
+ * Name of the contract custom error behind a failed call, if any. Reverts raised while a signer
+ * estimates gas are not decoded by ethers, so the raw revert data is parsed against the ABI.
+ */
+function revertName(error) {
+  if (error?.revert?.name) return error.revert.name;
+  const data = error?.data ?? error?.info?.error?.data;
+  if (typeof data !== "string" || data.length < 10) return null;
+  try {
+    return contractInterface.parseError(data)?.name ?? null;
+  } catch {
+    return null;
+  }
+}
 
 module.exports = { createChainService, revertName };

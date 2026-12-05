@@ -25,8 +25,12 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: blockchain/package-lock.json
+          cache-dependency-path: |
+            blockchain/package-lock.json
+            backend/package-lock.json
       - run: npm ci
+      - name: Install backend dependencies (used by the chain-service integration test)
+        run: npm ci --prefix ../backend
       - run: npx hardhat compile
       - name: Tests with coverage
         run: npx hardhat coverage
