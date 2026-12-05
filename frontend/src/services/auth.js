@@ -1,64 +1,55 @@
+// Session state in localStorage, exposed to React through useSyncExternalStore.
 import { useSyncExternalStore } from "react";
 
-const AUTH_CHANGE_EVENT = "blockseat-auth-change";
+const KEY = "blockseat_session";
+const TOKEN_KEY = "blockseat_token";
+const CHANGE = "blockseat-auth-change";
+const EMPTY = { token: "", bstId: "", walletAddress: "", roles: [] };
 
-function getAuthSnapshot() {
-  return {
-    token: localStorage.getItem("blockseat_token") || "",
-    bstId: localStorage.getItem("blockseat_bstId") || "",
-    walletAddress: localStorage.getItem("blockseat_wallet") || "",
-    adminToken: localStorage.getItem("blockseat_admin_token") || "",
-  };
-}
+let cached = read();
 
-let cachedSnapshot = getAuthSnapshot();
-
-function readAuthSnapshot() {
-  const nextSnapshot = getAuthSnapshot();
-  const hasChanged =
-    nextSnapshot.token !== cachedSnapshot.token ||
-    nextSnapshot.bstId !== cachedSnapshot.bstId ||
-    nextSnapshot.walletAddress !== cachedSnapshot.walletAddress ||
-    nextSnapshot.adminToken !== cachedSnapshot.adminToken;
-
-  if (hasChanged) {
-    cachedSnapshot = nextSnapshot;
+function read() {
+  try {
+    const session = JSON.parse(localStorage.getItem(KEY) || "null");
+    return session?.token ? session : EMPTY;
+  } catch {
+    return EMPTY;
   }
-
-  return cachedSnapshot;
-}
-
-function emitAuthChange() {
-  window.dispatchEvent(new Event(AUTH_CHANGE_EVENT));
 }
 
 function subscribe(callback) {
-  const handleChange = () => callback();
-
-  window.addEventListener("storage", handleChange);
-  window.addEventListener(AUTH_CHANGE_EVENT, handleChange);
-
+  const onChange = () => {
+    cached = read();
+    callback();
+  };
+  window.addEventListener("storage", onChange);
+  window.addEventListener(CHANGE, onChange);
   return () => {
-    window.removeEventListener("storage", handleChange);
-    window.removeEventListener(AUTH_CHANGE_EVENT, handleChange);
+    window.removeEventListener("storage", onChange);
+    window.removeEventListener(CHANGE, onChange);
   };
 }
 
 export function useAuth() {
-  return useSyncExternalStore(subscribe, readAuthSnapshot, readAuthSnapshot);
+  const session = useSyncExternalStore(subscribe, () => cached);
+  return { ...session, isAuthed: Boolean(session.token), hasRole: (role) => session.roles?.includes(role) };
 }
 
-export function signIn(authData) {
-  localStorage.setItem("blockseat_token", authData.token);
-  localStorage.setItem("blockseat_bstId", authData.bstId);
-  localStorage.setItem("blockseat_wallet", authData.walletAddress);
-  emitAuthChange();
+export function signIn({ token, user }) {
+  localStorage.setItem(KEY, JSON.stringify({ token, bstId: user.bstId, walletAddress: user.walletAddress, roles: user.roles }));
+  localStorage.setItem(TOKEN_KEY, token);
+  window.dispatchEvent(new Event(CHANGE));
+}
+
+export function updateRoles(roles) {
+  const session = read();
+  if (!session.token) return;
+  localStorage.setItem(KEY, JSON.stringify({ ...session, roles }));
+  window.dispatchEvent(new Event(CHANGE));
 }
 
 export function signOut() {
-  localStorage.removeItem("blockseat_token");
-  localStorage.removeItem("blockseat_bstId");
-  localStorage.removeItem("blockseat_wallet");
-  localStorage.removeItem("blockseat_admin_token");
-  emitAuthChange();
+  localStorage.removeItem(KEY);
+  localStorage.removeItem(TOKEN_KEY);
+  window.dispatchEvent(new Event(CHANGE));
 }

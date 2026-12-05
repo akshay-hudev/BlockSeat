@@ -9,15 +9,12 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@otplib/preset-browser": "^12.0.1",
     "axios": "^1.7.2",
     "html5-qrcode": "^2.3.8",
-    "otplib": "12.0.1",
     "qrcode.react": "^3.1.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "react-router-dom": "^6.26.0",
-    "vite-plugin-node-polyfills": "^0.26.0"
+    "react-router-dom": "^6.26.0"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.3.1",

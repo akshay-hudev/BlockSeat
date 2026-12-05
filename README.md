@@ -1,845 +1,252 @@
-# BlockSeat - Ee sala ticket namdhe guru! 🎫⛓️
+# BlockSeat
 
-**A blockchain-based NFT ticketing platform** designed to eliminate black-market ticket reselling through:
-- **ERC-721 NFT minting** on Polygon Amoy (testnet)
-- **Capped resale pricing** - prevent scalpers
-- **Yellow seats** - tickets locked to original buyer (no resale allowed)
-- **OTP + 2FA authentication** - secure phone-based login
-- **QR-based gate entry** - TOTP-verified ticket validation
-- **Razorpay integration** - seamless payment processing
+Event tickets as NFTs on Polygon, where the anti-scalping rules are enforced by the smart contract rather than by the UI: resale is capped at a price the organizer sets, concession seats cannot be transferred at all, and every ticket is burned when it is scanned at the gate.
 
----
+> **Credit.** BlockSeat was originally developed with **H M Ajay** and **BKS**. H M Ajay led the original repository and wrote the first contract, OTP login, Razorpay integration and deployment setup; BKS wrote the Redis waiting room and CAPTCHA check; H M Akshay wrote the validation, transaction-retry and test layer, the non-resellable seat flag and owner verification. That history is preserved in this repository.
+>
+> **This version adds** on-chain enforcement (OpenZeppelin 5 contract with per-event organizer roles, a basis-point resale cap, soulbound seats, operator-attested resale with seller signatures, burn on entry), payment-bound idempotent minting, a real OTP flow, gate-role authorization with server-signed rotating QR codes, a rebuilt frontend, 140 automated tests and CI.
 
-## 🚀 Quick Start
+## Contents
 
-### Prerequisites
-- **Node.js 18+** and npm
-- **MongoDB** (Atlas or local)
-- **Polygon Amoy RPC** endpoint (get from Alchemy/Infura)
-- **Razorpay** test account keys
-- **Cloudflare Turnstile** CAPTCHA keys (optional)
+- [The problem](#the-problem)
+- [How it works](#how-it-works)
+- [Architecture](#architecture)
+- [Contract design](#contract-design)
+- [Trust model](#trust-model)
+- [API](#api)
+- [Running locally](#running-locally)
+- [Configuration](#configuration)
+- [Testing](#testing)
+- [Deployment](#deployment)
+- [Limitations](#limitations)
 
-### Setup in 5 Minutes
+## The problem
 
-#### 1. Clone & Install
-```bash
-git clone <repo-url>
-cd BlockSeat_HashCoders
+Ticket scalpers buy seats in bulk and resell them at several times face value. Most "NFT ticketing" demos claim to stop this but only check the price in the web app; anyone who calls the API directly, or the token's standard `transferFrom`, can move a ticket at any price. BlockSeat puts the rules in the contract so that the only way a ticket changes hands is a function that checks them.
+
+## How it works
+
+1. **Sign in** with a phone number and a one-time code. A first login creates an account, a BST ID (for example `BST-2026-00001`) and a custodial wallet.
+2. **Buy.** Pick seats on the seat map. The server prices the order from its own seat records, holds the seats for 10 minutes and creates a Razorpay order. After Razorpay Checkout (test mode) succeeds, the server verifies the payment signature and the captured amount, then mints one token per seat. Minting is keyed by the order, so a retried confirmation or a Razorpay webhook never mints twice.
+3. **Show your ticket.** The ticket page fetches a QR token signed by the server that is valid for 30 seconds and refreshes it automatically. The browser holds no secret, so it cannot produce codes on its own, and screenshots expire.
+4. **Resell** (resellable seats only), either on the event's open market or as a private offer to a BST ID. The form shows the organizer's cap; the API refuses a higher price, and so does the contract. When a buyer pays, the server submits the seller's signed authorization and the payment reference to the contract, which moves the token.
+5. **Enter.** Gate staff scan the QR code. The API checks the token signature, the QR version (bumped on every resale), and that the on-chain owner matches its record, then calls `admitAndBurn`. A second scan is refused.
+6. **Verify.** Anyone can look up a token number and compare BlockSeat's record with the owner the contract reports.
+
+Concession seats (row E1 in the default stadium template) are sold cheaper on the condition that they are not resold; they are minted as non-resellable and cannot move at all.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Browser
+    UI["React SPA (Vite)"]
+    RZP["Razorpay Checkout (test mode)"]
+  end
+  subgraph API["Express API"]
+    Routes["Routes + zod validation\nhelmet, CORS allowlist, rate limits"]
+    Services["Services: OTP, orders, resale,\nQR tokens, custodial wallets"]
+    Chain["Chain service\n(ethers v6, nonce manager,\nidempotent retries)"]
+  end
+  Mongo[("MongoDB\nusers, events, seats,\norders, tickets, listings")]
+  Redis[("Redis (optional)\nwaiting room")]
+  Contract["BlockSeatTicket.sol\nPolygon Amoy"]
+  RazorpayAPI["Razorpay API"]
+  SMS["SMS provider\n(Twilio, optional)"]
+
+  UI -- "REST + JWT" --> Routes
+  UI --> RZP
+  RZP -- "signed payment result" --> UI
+  Routes --> Services
+  Services --> Mongo
+  Services --> Redis
+  Services --> Chain
+  Services -- "orders, payment checks, refunds" --> RazorpayAPI
+  RazorpayAPI -- "payment.captured webhook" --> Routes
+  Services --> SMS
+  Chain -- "operator and gate keys" --> Contract
 ```
 
-#### 2. Backend Setup
-```bash
-cd backend
-npm install
-cp .env.example .env
-```
+| Folder | What it is |
+|---|---|
+| `blockchain/` | Hardhat project: `contracts/BlockSeatTicket.sol`, tests, deploy and ABI-export scripts |
+| `backend/` | Express 5 API. `app.js` builds the app from injected dependencies; `server.js` wires the real ones |
+| `frontend/` | React 18 + Vite SPA |
+| `.github/workflows/ci.yml` | Contract tests with coverage and gas report, backend tests, frontend build |
 
-**Fill `.env` file:**
-```env
-MONGO_URI=mongodb+srv://user:pass@cluster.mongodb.net/blockseat
-JWT_SECRET=your-super-secret-jwt-key
-MASTER_ENCRYPTION_KEY=your-32-char-encryption-key
-POLYGON_RPC_URL=https://polygon-amoy.g.alchemy.com/v2/YOUR_KEY
-CONTRACT_ADDRESS=0x...deployed_contract_address
-ADMIN_PRIVATE_KEY=0x...admin_wallet_private_key
-RAZORPAY_KEY_ID=rzp_test_xxx
-RAZORPAY_KEY_SECRET=secret_xxx
-TOTP_ISSUER=BlockSeat
-PORT=5000
-NODE_ENV=development
-```
+MongoDB is the source of truth for things the chain does not know (phone numbers, BST IDs, seat holds, orders, listings). The contract is the source of truth for ownership, use and the resale rules; the API checks the chain before admitting anyone.
 
-**Start Backend:**
-```bash
-npm run dev
-# Backend running on http://localhost:5000
-```
+## Contract design
 
-#### 3. Frontend Setup
-```bash
-cd frontend
-npm install
-npm run dev
-# App running on http://localhost:3000
-```
+`blockchain/contracts/BlockSeatTicket.sol` (Solidity 0.8.24, OpenZeppelin 5.6: `ERC721`, `AccessControl`, `ReentrancyGuard`, `EIP712`, `SignatureChecker`).
 
-#### 4. (Optional) Deploy Smart Contract
+**Roles**
+
+| Role | Held by | Can |
+|---|---|---|
+| `DEFAULT_ADMIN_ROLE` | Deployer wallet | Grant and revoke roles |
+| `OPERATOR_ROLE` | Backend operator key | `createEvent`, `mint`, `resell` |
+| `GATE_ROLE` | Backend gate key (may equal the operator) | `admitAndBurn` |
+| `organizerRole(eventKey)` | One role per event, granted by `createEvent` | `setResalePolicy` for that event only |
+
+**Rules the contract enforces**
+
+- **Resale cap per event.** `resaleCapBps` is set per event between 10,000 (face value) and 20,000 (2x). `resell` reverts with `PriceAboveCap` when `price > faceValue * capBps / 10000`. The cap is read at resale time, so an organizer's change applies to tickets already sold.
+- **No transfers outside `resell`.** `_update` is overridden: mints and burns are allowed, and a holder-to-holder move is allowed only while `resell` is executing. `transferFrom`, both `safeTransferFrom` overloads, `approve` and `setApprovalForAll` all revert, for every caller, including the operator and the admin.
+- **Soulbound seats.** Seats minted with `resellable = false` are rejected by `resell` (`SeatNotResellable`), and the rule above means nothing else can move them.
+- **Owner consent.** `resell` requires an EIP-712 `ResaleAuthorization(tokenId, buyer, price, nonce, deadline)` signed by the current owner (EOA or ERC-1271 wallet). The nonce increments on every resale, so a signature cannot be replayed; a self-custodied owner can revoke outstanding authorizations.
+- **Single-use payment references.** Each resale records a `paymentRef` (the hash of the Razorpay payment id); reusing one reverts. This also makes a retried `resell` safe.
+- **One entry per ticket.** `admitAndBurn` burns the token. Token ids and seats are marked as issued forever, so a burned ticket can never be minted again and a second admission reverts.
+- **Per-event wallet limit** (`maxPerWallet`, at most 10) on mints and on resale buyers.
+- Custom errors throughout, events for every state change (`EventCreated`, `ResalePolicyUpdated`, `TicketMinted`, `TicketResold`, `TicketAdmitted`, `ResaleAuthorizationsRevoked`), `nonReentrant` on state-changing operator functions, and `_mint` rather than `_safeMint` so minting makes no external call.
+
+**Gas** (measured with `hardhat-gas-reporter` on the Hardhat network, optimizer 200 runs; averages over the test suite): `mint` 155,473, `resell` 141,185, `admitAndBurn` 51,809, `createEvent` 78,412, `setResalePolicy` 32,047; deployment 2,946,835.
+
+## Trust model
+
+Be precise about what is and is not trustless here.
+
+**The contract guarantees**, whoever runs the backend:
+
+- no ticket moves except through `resell`, and never at a recorded price above the event's cap;
+- no ticket moves without a signature from its current owner;
+- non-resellable seats never move;
+- each payment reference is used at most once, and each ticket is admitted at most once.
+
+**The operator (the BlockSeat backend) is trusted to:**
+
+- **report the price that was actually paid.** Payment is in INR through Razorpay, which the contract cannot see. The backend only submits a resale after verifying Razorpay's signature and fetching the captured payment, and it uses that amount, but a malicious operator could record a lower price than a buyer paid off-platform. This is an operator-attested design, not an on-chain escrow;
+- **hold users' keys.** Wallets are custodial. Keys are generated per user and encrypted with AES-256-GCM; the server decrypts a key only to sign a resale authorization after the owner asks for a listing. Because the server holds both the owner's key and the operator key, owner consent is, in practice, enforced by the server today. The contract is written so that self-custodied wallets (EOA or ERC-1271) work without changes;
+- **mint only after payment**, and only to the buyer's wallet. Nothing on-chain links a mint to a payment.
+
+Moving payment on-chain (a payable or stablecoin escrow in `resell`) would remove the first assumption; non-custodial wallets would remove the second. Both are listed under [Limitations](#limitations).
+
+## API
+
+All errors use one shape: `{ "error": { "code", "message", "details?" }, "requestId" }`. Request bodies are validated with zod and unknown fields are stripped, so clients cannot send prices, token ids or owners.
+
+| Method and path | Auth | Purpose |
+|---|---|---|
+| `GET /health`, `GET /ready` | none | Liveness; readiness checks MongoDB and the RPC endpoint |
+| `GET /config` | none | Public settings: demo mode, Razorpay key id, chain id, contract address |
+| `POST /auth/otp/request`, `POST /auth/otp/verify`, `GET /auth/me` | none / JWT | Phone login |
+| `GET /events`, `GET /events/:eventId` | none | Events and seat map |
+| `PATCH /events/:eventId/resale-policy` | organizer of the event, or admin | Change cap and open or close resale (on-chain) |
+| `POST /orders` | JWT + waiting-room pass | Hold seats and create a Razorpay order |
+| `POST /orders/:orderId/confirm`, `GET /orders/:orderId` | JWT | Verify payment and mint; poll status |
+| `GET /tickets`, `POST /tickets/:tokenId/qr` | JWT | Wallet; short-lived QR token |
+| `GET /tickets/:tokenId/verify` | none | Public on-chain ownership check |
+| `GET /resale/listings?eventId=`, `GET /resale/listings/mine` | none / JWT | Market and your listings and offers |
+| `POST /resale/listings`, `DELETE /resale/listings/:id`, `POST /resale/listings/:id/decline` | JWT | List, cancel, decline an offer |
+| `POST /resale/listings/:id/order`, `POST /resale/listings/:id/confirm` | JWT (+ waiting-room pass) | Reserve and pay; settle on-chain |
+| `POST /gate/admit` | JWT + `gate` role | Verify QR, check on-chain owner, burn |
+| `POST /admin/events`, `POST /admin/roles`, `GET /admin/staff`, `GET /admin/orders/attention` | JWT + `admin` role | Schedule events, manage staff, see orders that need follow-up |
+| `POST /webhooks/razorpay` | HMAC signature | Completes purchases if the buyer closes the browser |
+
+**Security measures:** configuration validated at startup with no secret defaults (the process exits listing every missing or weak variable, and refuses to reuse a secret for two purposes); OTP codes from `crypto.randomInt`, stored only as an HMAC, 5-minute expiry, 5 attempts counted atomically, single use, 30-second resend cooldown and 5 codes per phone per hour, plus IP and phone rate limits; JWTs pinned to HS256 with issuer and audience, roles read from the database on every request; helmet headers; CORS allowlist; timing-safe signature comparisons; seat holds and listing reservations claimed with atomic conditional updates; unique indexes on seat per event, token id, payment id and one active listing per ticket; pino structured logs with request ids and redaction of tokens and keys.
+
+## Running locally
+
+Prerequisites: Node.js 22, Docker (for MongoDB), and free [Razorpay test-mode keys](https://dashboard.razorpay.com/) if you want to try checkout.
+
 ```bash
+# 1. Install
+(cd blockchain && npm ci) && (cd backend && npm ci) && (cd frontend && npm ci)
+
+# 2. MongoDB
+docker run -d --name blockseat-mongo -p 27017:27017 mongo:7
+
+# 3. Local chain (keep this terminal open) and contract
 cd blockchain
-npm install
-npx hardhat run scripts/deploy.js --network amoy
-# Copy deployed contract address to backend .env
+npx hardhat node                    # prints funded test accounts and their keys
+npx hardhat run scripts/deploy.js --network localhost   # in a second terminal
+# -> address in blockchain/deployments/localhost.json; operator and gate roles go to account #0
+
+# 4. API
+cd ../backend
+cp .env.example .env
+# Set CONTRACT_ADDRESS from deployments/localhost.json, OPERATOR_PRIVATE_KEY to account #0's key
+# from the `hardhat node` output, Razorpay test keys, BOOTSTRAP_ADMIN_PHONES to your number,
+# and generate the secrets as described at the top of .env.example.
+npm run seed     # creates three demo events in MongoDB and on the local chain
+npm run dev      # http://localhost:5000 ; with OTP_PROVIDER=console codes appear in this log
+
+# 5. Web app
+cd ../frontend
+cp .env.example .env    # VITE_API_BASE_URL=http://localhost:5000
+npm run dev             # http://localhost:3000
 ```
 
----
-
-## 📋 System Architecture
-
-```
-┌─────────────────────────────────────────────────────────────────────────────────────┐
-│                                  BLOCKSEAT SYSTEM                                   │
-└─────────────────────────────────────────────────────────────────────────────────────┘
-
-┌──────────────────────────────────────────────────────────────────────────────────────┐
-│                          🖥️  FRONTEND (React + Vite)                                │
-├──────────────────────────────────────────────────────────────────────────────────────┤
-│                                                                                      │
-│  ┌────────────────┐  ┌────────────────┐  ┌────────────────┐  ┌────────────────┐   │
-│  │  Login Page    │  │  Event Browse  │  │   Checkout     │  │  My Tickets    │   │
-│  │ OTP + CAPTCHA  │  │ & Seat Select  │  │  (Razorpay)    │  │  QR Display    │   │
-│  └────────────────┘  └────────────────┘  └────────────────┘  └────────────────┘   │
-│         │                    │                    │                    │            │
-│         ├────────────────────┼────────────────────┼────────────────────┤            │
-│         │                    │                    │                    │            │
-│  ┌────────────────┐  ┌────────────────┐  ┌────────────────┐           │            │
-│  │  Transfer      │  │ Gate Scanner   │  │  Verify Owner  │           │            │
-│  │  Request       │  │ (TOTP Verify)  │  │  (Public)      │           │            │
-│  └────────────────┘  └────────────────┘  └────────────────┘           │            │
-│         │                    │                    │                    │            │
-└─────────┼────────────────────┼────────────────────┼────────────────────┼────────────┘
-          │                    │                    │                    │
-          │               API Calls (Axios)        │                    │
-          └────────────┬───────────────────────────┴────────────────────┘
-                       │
-                       ▼
-┌──────────────────────────────────────────────────────────────────────────────────────┐
-│                        🔧  BACKEND (Express.js on Port 5000)                         │
-├──────────────────────────────────────────────────────────────────────────────────────┤
-│                                                                                      │
-│  ┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐                  │
-│  │  Auth Routes     │  │  Event Routes    │  │  Ticket Routes   │                  │
-│  ├──────────────────┤  ├──────────────────┤  ├──────────────────┤                  │
-│  │ • send-otp       │  │ • GET events     │  │ • GET /tickets   │                  │
-│  │ • verify-otp     │  │ • GET seats      │  │ • POST /mint     │                  │
-│  │ • JWT issuance   │  │ • Event listing  │  │ • Get balance    │                  │
-│  └──────────────────┘  └──────────────────┘  └──────────────────┘                  │
-│         │                      │                      │                             │
-│  ┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐                  │
-│  │ Transfer Routes  │  │  Gate Routes     │  │  Queue Routes    │                  │
-│  ├──────────────────┤  ├──────────────────┤  ├──────────────────┤                  │
-│  │ • Resale request │  │ • verify TOTP    │  │ • join queue     │                  │
-│  │ • Market listing │  │ • Burn ticket    │  │ • queue status   │                  │
-│  │ • Accept payment │  │ • QR validation  │  │ • queue pass     │                  │
-│  └──────────────────┘  └──────────────────┘  └──────────────────┘                  │
-│         │                      │                      │                             │
-│  ┌──────────────────┐  ┌──────────────────┐                                         │
-│  │  Admin Routes    │  │ Payment Routes   │                                         │
-│  ├──────────────────┤  ├──────────────────┤                                         │
-│  │ • create event   │  │ • create-order   │                                         │
-│  │ • add seats      │  │ • verify payment │                                         │
-│  └──────────────────┘  └──────────────────┘                                         │
-│         │                      │                                                    │
-└─────────┼──────────────────────┼────────────────────────────────────────────────────┘
-          │                      │
-          ├──────────┬───────────┤
-          │          │           │
-          ▼          ▼           ▼
-┌──────────────────────────────────────────────────────────────────────────────────────┐
-│                   💾  DATA LAYER (MongoDB Atlas / Local)                             │
-├──────────────────────────────────────────────────────────────────────────────────────┤
-│                                                                                      │
-│  ┌─────────────────────┐  ┌─────────────────────┐  ┌─────────────────────┐         │
-│  │  Users Collection   │  │  Tickets Collection │  │  Events Collection  │         │
-│  ├─────────────────────┤  ├─────────────────────┤  ├─────────────────────┤         │
-│  │ • phone             │  │ • tokenId           │  │ • eventId           │         │
-│  │ • bstId             │  │ • ownerBstId        │  │ • name              │         │
-│  │ • walletAddress     │  │ • seat              │  │ • date              │         │
-│  │ • encryptedKey      │  │ • faceValue         │  │ • venue             │         │
-│  │                     │  │ • maxResalePrice    │  │ • seats (array)     │         │
-│  │                     │  │ • canResale ⭐      │  │ • seatType (yellow) │         │
-│  │                     │  │ • qrSecret          │  │                     │         │
-│  │                     │  │ • txHash            │  │                     │         │
-│  └─────────────────────┘  └─────────────────────┘  └─────────────────────┘         │
-│                                                                                      │
-│  ┌─────────────────────────────┐  ┌─────────────────────────────┐                  │
-│  │ TransferRequests Collection │  │  ResaleListings Collection  │                  │
-│  ├─────────────────────────────┤  ├─────────────────────────────┤                  │
-│  │ • tokenId                   │  │ • tokenId                   │                  │
-│  │ • sellerBstId               │  │ • sellerBstId               │                  │
-│  │ • buyerBstId                │  │ • resalePrice               │                  │
-│  │ • resalePrice               │  │ • eventId                   │                  │
-│  │ • status (pending/complete) │  │ • status (listed/sold)      │                  │
-│  └─────────────────────────────┘  └─────────────────────────────┘                  │
-│                                                                                      │
-└──────────────────────────────────────────────────────────────────────────────────────┘
-          │
-          │  [Indexed Queries, Atomic Updates]
-          │
-          ▼
-┌──────────────────────────────────────────────────────────────────────────────────────┐
-│              ⛓️  BLOCKCHAIN LAYER (Polygon Amoy Testnet)                             │
-├──────────────────────────────────────────────────────────────────────────────────────┤
-│                                                                                      │
-│  ┌────────────────────────────────────────────────────────────────────────────┐    │
-│  │         Smart Contract: BlockSeatTicket.sol (ERC-721)                      │    │
-│  ├────────────────────────────────────────────────────────────────────────────┤    │
-│  │                                                                            │    │
-│  │  ┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐         │    │
-│  │  │  Mint Function   │  │ Transfer Function│  │  Burn Function   │         │    │
-│  │  ├──────────────────┤  ├──────────────────┤  ├──────────────────┤         │    │
-│  │  │ • Create NFT     │  │ • Transfer owner │  │ • Mark as used   │         │    │
-│  │  │ • Store metadata │  │ • Update ledger  │  │ • Prevent reuse  │         │    │
-│  │  │ • RPC via admin  │  │ • On-chain sig   │  │ • Gas: ~50K wei  │         │    │
-│  │  │ • Gas: ~200K wei │  │ • Gas: ~80K wei  │  │                  │         │    │
-│  │  └──────────────────┘  └──────────────────┘  └──────────────────┘         │    │
-│  │                                                                            │    │
-│  │  ┌──────────────────────────────────────────────────────────────┐         │    │
-│  │  │  View Functions:                                             │         │    │
-│  │  │  • ownerOf(tokenId) → get current owner address             │         │    │
-│  │  │  • getTicketData(tokenId) → fetch on-chain metadata          │         │    │
-│  │  └──────────────────────────────────────────────────────────────┘         │    │
-│  │                                                                            │    │
-│  └────────────────────────────────────────────────────────────────────────────┘    │
-│                                                                                      │
-│  Network: Polygon Amoy (Testnet)                                                   │
-│  RPC Endpoint: https://polygon-amoy.g.alchemy.com/v2/{YOUR_KEY}                   │
-│  Gas Token: POL (free on testnet)                                                  │
-│                                                                                      │
-└──────────────────────────────────────────────────────────────────────────────────────┘
-          ▲
-          │  [Ethers.js Calls via Admin Signer]
-          │
-          ├─────────────────────────────────────────────────────────┐
-          │                                                           │
-    ┌─────────────────────────────────────────────────────────────────────────┐
-    │              🌍  EXTERNAL SERVICES & INTEGRATIONS                       │
-    ├─────────────────────────────────────────────────────────────────────────┤
-    │                                                                         │
-    │  ┌──────────────────────────────┐  ┌──────────────────────────────┐    │
-    │  │     Razorpay SDK             │  │  Cloudflare Turnstile        │    │
-    │  ├──────────────────────────────┤  ├──────────────────────────────┤    │
-    │  │ • Payment Processing         │  │ • CAPTCHA Verification       │    │
-    │  │ • Order Creation             │  │ • Bot Prevention             │    │
-    │  │ • Webhook: Payment Success   │  │ • Frontend + Backend         │    │
-    │  │ • Refund Handling            │  │   Validation                 │    │
-    │  └──────────────────────────────┘  └──────────────────────────────┘    │
-    │                                                                         │
-    └─────────────────────────────────────────────────────────────────────────┘
-
-
-DATA FLOW SUMMARY:
-═════════════════════════════════════════════════════════════════════════════════════
-
-1. USER BOOKING FLOW:
-   Frontend (Login) → OTP Verify → JWT Token → Browse Events → Select Seats
-        ↓
-   Queue Pass → Payment Order (Razorpay) → Razorpay Callback
-        ↓
-   Backend: Mint Ticket → ERC-721 Contract Call → Blockchain TX
-        ↓
-   Store in MongoDB → Update Seat in Events → Return to My Tickets
-
-2. TRANSFER FLOW:
-   Frontend (Transfer Request) → Backend: Create TransferRequest
-        ↓
-   Buyer Accepts → Payment Order → Razorpay Callback
-        ↓
-   Backend: Update Ticket Owner → ERC-721 Transfer → Rotate QR Secret
-        ↓
-   Update MongoDB → Notify both parties
-
-3. GATE ENTRY FLOW:
-   Frontend (QR Code) → Scanner reads QR + TOTP
-        ↓
-   Backend: Verify TOTP → Check On-chain Owner → Burn Ticket
-        ↓
-   Blockchain: Mark as Used → Frontend: Entry Granted/Denied
-
-4. YELLOW SEAT FLOW:
-   Frontend: Click Yellow Seat → Warning Modal
-        ↓
-   User Confirms → Add to Cart → Normal Checkout
-        ↓
-   Backend: Set canResale=false → Store in DB + Blockchain
-        ↓
-   Transfer Page: Block Resale Option (canResale=false check)
-```
-
----
-
-## 🏗️ Monorepo Structure
-
-```
-BlockSeat_HashCoders/
-├── frontend/                 # React + Vite frontend
-│   ├── src/
-│   │   ├── pages/           # Login, Events, Tickets, Transfer, Gate Scanner
-│   │   ├── components/      # SeatGrid, NavBar, ErrorBoundary
-│   │   ├── services/        # API client, Queue Pass service
-│   │   └── styles.css       # Dark theme luxury styling
-│   └── vite.config.js
-│
-├── backend/                  # Express API server
-│   ├── routes/              # Auth, Events, Tickets, Transfer, Gate, Admin
-│   ├── models/              # User, Ticket, Event, TransferRequest, ResaleListing
-│   ├── middleware/          # JWT Auth, Rate Limiter, Queue Pass, Validation
-│   ├── config/              # DB, Blockchain, Logger, Captcha, Env Validation
-│   ├── schemas/             # Joi validation schemas
-│   ├── utils/               # Wallet Manager, TOTP Helper, TX Retry, txRetry
-│   ├── tests/               # Jest unit & integration tests
-│   └── server.js
-│
-└── blockchain/              # Solidity smart contract
-    ├── contracts/
-    │   └── BlockSeatTicket.sol
-    ├── scripts/
-    │   └── deploy.js
-    └── hardhat.config.js
-```
-
----
-
-## 🎯 Core Features
-
-### 1. **Phone-Based Authentication**
-- OTP sent via SMS/console (demo)
-- User creation with wallet keypair (encrypted on DB)
-- JWT token valid for 7 days
-- Rate limited to prevent brute force
-
-### 2. **Event Management**
-- **Create Events** (Admin only)
-- **Dynamic Seat Pricing** by section/row
-- **Seat Types**: Normal (transferable) vs Yellow (locked to buyer)
-- **Seat Status**: Available, Taken, Market Listed
-
-### 3. **Booking & Checkout**
-- **Queue-based waiting room** to prevent checkout crushing
-- **Max 4 active tickets** per user wallet
-- **Atomic seat claiming** - prevents double bookings
-- **Razorpay payments** with order tracking
-- **On-chain minting** after payment succeeds
-
-### 4. **Yellow Seat (No-Resale) Feature** ⭐
-- Mark seats as "yellow" - buyers cannot resale
-- Warning modal shown before purchase
-- `canResale: false` flag stored in ticket
-- Transfer page blocks resale with error message
-
-### 5. **Capped Resale**
-- `maxResalePrice = faceValue × 1.1` (10% cap)
-- Transfer request flow between buyers/sellers
-- Transfer requests blocked if one is pending
-- QR secret rotates after transfer
-
-### 6. **QR-Based Gate Validation**
-- TOTP code embedded in QR + encrypted payload
-- Stateless verification (no backend DB check required)
-- Prevents duplicate QR scans
-- Burn ticket on entry (marks as used on-chain)
-
-### 7. **Marketplace Resale Listings**
-- Sellers list available tickets
-- Buyers can buy from marketplace
-- Same capped pricing rules apply
-- Public listing visibility
-
----
-
-## 🔌 API Endpoints
-
-### Authentication
-```
-POST   /auth/send-otp              # Send OTP to phone
-POST   /auth/verify-otp            # Verify OTP, get JWT + bstId
-```
-
-### Events
-```
-GET    /events                      # List all events with seat counts
-GET    /events/:id/seats            # Get detailed seat map for event
-```
-
-### Tickets (Auth Required)
-```
-GET    /tickets                     # Get user's tickets
-POST   /tickets/mint                # Mint new ticket (after payment)
-GET    /tickets/public/:tokenId/owner  # Public lookup - who owns ticket?
-```
-
-### Transfer & Resale (Auth Required)
-```
-POST   /transfer/request            # Create transfer request
-GET    /transfer/requests/incoming  # Received transfer requests
-GET    /transfer/requests/sent      # Sent transfer requests
-POST   /transfer/request/:id/accept-order # Accept & create payment order
-POST   /transfer/request/:id/complete    # Complete transfer after payment
-
-GET    /market/listings/event/:eventId   # See resale listings
-POST   /market/listing               # List ticket for resale
-GET    /market/listings/my           # My active listings
-POST   /market/listing/:id/create-order  # Buy from marketplace
-POST   /market/listing/:id/complete      # Complete marketplace purchase
-```
-
-### Gate Verification (Public)
-```
-POST   /gate/verify                 # Verify QR + TOTP before entry
-POST   /gate/burn                   # Mark ticket as used (burn on-chain)
-```
-
-### Admin (Admin Auth Required)
-```
-POST   /admin/login                 # Admin login
-POST   /admin/matches               # Create new event
-```
-
-### Queue Management
-```
-POST   /queue/join                  # Get queue pass for checkout
-GET    /queue/status                # Check queue position
-```
-
----
-
-## 🛠️ Tech Stack
-
-### Frontend
-| Technology | Purpose |
-|-----------|---------|
-| **React 18** | UI component framework |
-| **Vite 5** | Build tool & dev server |
-| **React Router 6** | Client-side routing |
-| **Axios** | HTTP client |
-| **Razorpay SDK** | Payment gateway UI |
-| **CSS3** | Dark theme luxury styling |
-
-### Backend
-| Technology | Purpose |
-|-----------|---------|
-| **Express.js** | REST API server |
-| **Node.js 18+** | JavaScript runtime |
-| **MongoDB** | NoSQL database |
-| **Mongoose** | MongoDB ODM |
-| **Ethers.js** | Blockchain interaction |
-| **JWT** | Token-based auth |
-| **Razorpay** | Payment processing |
-| **Joi** | Schema validation |
-| **Jest** | Unit & integration testing |
-| **bcryptjs** | Password hashing |
-
-### Blockchain
-| Technology | Purpose |
-|-----------|---------|
-| **Solidity** | Smart contract language |
-| **Hardhat** | Development framework |
-| **OpenZeppelin** | ERC-721 standard |
-| **Polygon Amoy** | Testnet (gas-free) |
-
-### Key Libraries
-| Package | Version | Use |
-|---------|---------|-----|
-| `ethers.js` | 6.x | Web3 contract interaction |
-| `speakeasy` | - | TOTP generation/validation |
-| `jsonwebtoken` | - | JWT signing/verification |
-| `razorpay` | - | Payment gateway API |
-
----
-
-## 📊 Data Models
-
-### User
-```javascript
-{
-  phone: String (unique, index),
-  bstId: String (unique, generated),
-  walletAddress: String (Ethereum address),
-  encryptedPrivateKey: String (AES encrypted)
-}
-```
-
-### Ticket
-```javascript
-{
-  tokenId: Number (unique, on-chain reference),
-  eventId: String,
-  seat: String,
-  ownerBstId: String,
-  ownerWalletAddress: String,
-  faceValue: Number (in INR),
-  maxResalePrice: Number,
-  isUsed: Boolean,
-  transferCount: Number,
-  canResale: Boolean,  // false for yellow seats
-  qrSecret: String (for TOTP),
-  txHash: String (blockchain TX hash)
-}
-```
-
-### Event
-```javascript
-{
-  eventId: String (unique),
-  name: String,
-  date: Date,
-  venue: String,
-  totalSeats: Number,
-  seats: [{
-    seatId: String,
-    row: String,
-    stand: String,
-    price: Number,
-    isTaken: Boolean,
-    seatType: String  // "normal" or "yellow"
-  }]
-}
-```
-
-### TransferRequest
-```javascript
-{
-  tokenId: Number,
-  sellerBstId: String,
-  buyerBstId: String,
-  resalePrice: Number,
-  status: String  // "pending", "accepted", "declined"
-}
-```
-
----
-
-## 🔄 End-to-End User Flows
-
-### Flow 1: Login → Browse → Book → Pay → Mint
-1. User opens `/login` page
-2. Enters phone number + solves CAPTCHA
-3. Backend sends OTP (console demo)
-4. User enters OTP
-5. Backend creates wallet keypair, stores encrypted key
-6. User gets JWT token + BST ID
-7. Redirected to `/events` (event listing)
-8. User selects event → sees available/taken/yellow seats
-9. Clicks yellow seat → warning modal shown
-10. User confirms understanding → seat added to selection
-11. Clicks "Book" → joins checkout queue
-12. Razorpay checkout modal opens
-13. Payment succeeds
-14. Backend mints ticket ERC-721 on Polygon with `canResale=false`
-15. Ticket stored in MongoDB
-16. User redirected to `/my-tickets`
-
-### Flow 2: Transfer Normal (Transferable) Ticket
-1. User navigates to `/transfer/:tokenId`
-2. Enters recipient BST ID
-3. Clicks "Lookup Buyer"
-4. Backend verifies buyer exists (returns name)
-5. User enters resale price (capped at `maxResalePrice`)
-6. Clicks "Send Transfer Request"
-7. TransferRequest created with status `pending`
-8. Receiver sees request in `/my-tickets`
-9. Receiver clicks "Accept & Buy"
-10. Payment order created (for resale amount)
-11. Razorpay checkout opens
-12. Payment succeeds
-13. Backend transfers NFT ownership on blockchain
-14. QR secret rotates (invalidates old owner's QR)
-15. New owner sees ticket in wallet
-
-### Flow 3: Gate Entry with QR Verification
-1. User opens `/qr/:tokenId` page
-2. Displays dynamic QR code (TOTP-based)
-3. Gate attendant scans QR
-4. System extracts tokenId + TOTP code
-5. Backend verifies TOTP against stored `qrSecret`
-6. Checks ticket not already used
-7. Confirms on-chain ownership
-8. Returns `VALID` status
-9. Attendant clicks "Confirm Entry"
-10. Backend burns ticket (`isUsed=true`)
-11. On-chain, ticket marked as used
-12. QR no longer works (stateless check prevents re-entry)
-
-### Flow 4: Attempt to Resale Yellow Seat Ticket (Blocked)
-1. User has yellow seat ticket (with `canResale=false`)
-2. Navigates to `/transfer/:tokenId`
-3. Page detects `canResale=false`
-4. Shows error: "❌ This ticket is restricted from resale"
-5. Transfer form hidden
-6. User cannot proceed
-
----
-
-## 🧪 Testing
-
-### Run Backend Tests
-```bash
-cd backend
-npm test
-
-# Run specific test file
-npm test -- auth.test.js
-```
-
-### Admin Test Credentials
-```
-User: admin
-Password: admin@123
-```
-
-### Test Flow
-1. Login with phone `9876543210` (any 10 digits)
-2. OTP printed to console
-3. Verify with that OTP
-4. Get access to events & booking
-
----
-
-## 🔐 Security Features
-
-- **Encrypted Private Keys** - AES-256 encryption for wallet keys
-- **Rate Limiting** - Auth endpoints limited to 5 requests/min
-- **JWT Expiry** - 7-day token expiry
-- **TOTP Validation** - Time-based OTP prevents QR reuse
-- **Atomic Transactions** - MongoDB transactions ensure consistency
-- **Validation Schemas** - Joi validation on all inputs
-- **CORS Enabled** - Configured for frontend URLs only
-
----
-
-## 📝 Environment Variables
-
-See [`.env.example`](backend/.env.example) for all required variables:
-
-```env
-# Database
-MONGO_URI                  # MongoDB connection string
-
-# JWT & Encryption
-JWT_SECRET                 # Secret for token signing (min 32 chars)
-MASTER_ENCRYPTION_KEY      # Key for wallet encryption (32 chars)
-
-# Blockchain
-POLYGON_RPC_URL            # Alchemy/Infura RPC endpoint
-CONTRACT_ADDRESS           # Deployed ERC-721 contract address
-ADMIN_PRIVATE_KEY          # Admin wallet private key (for minting)
-
-# Payment
-RAZORPAY_KEY_ID            # Razorpay API key
-RAZORPAY_KEY_SECRET        # Razorpay secret
-
-# CAPTCHA (Optional)
-CAPTCHA_SECRET_KEY         # Cloudflare Turnstile secret
-
-# Server
-PORT                       # Server port (default: 5000)
-NODE_ENV                   # development or production
-```
-
----
-
-## 📚 Project Structure Explained
-
-### `/routes` - API Endpoints
-- `auth.js` - OTP generation, verification, JWT issuance
-- `events.js` - Event listing, seat maps
-- `tickets.js` - Mint, retrieve, public lookup
-- `transfer.js` - Transfer requests, marketplace, resale payments
-- `gate.js` - QR validation, ticket burning
-- `admin.js` - Event creation (admin only)
-- `queue.js` - Queue pass for checkout management
-
-### `/models` - Database Schemas
-- `User.js` - Wallet keypair, phone, BST ID
-- `Ticket.js` - NFT metadata (on + off-chain)
-- `Event.js` - Seat inventory
-- `TransferRequest.js` - Pending/completed transfers
-- `ResaleListing.js` - Marketplace listings
-
-### `/middleware` - Request Processing
-- `authMiddleware.js` - JWT verification
-- `validate.js` - Joi schema validation
-- `rateLimiter.js` - Rate limiting per endpoint
-- `queuePass.js` - Checkout queue validation
-
-### `/utils` - Helper Functions
-- `walletManager.js` - Create/encrypt wallet keys
-- `totpHelper.js` - TOTP generation & verification
-- `txRetry.js` - Retry logic for blockchain TXs
-
----
-
-## 🚀 Deployment Checklist
-
-- [ ] Set `NODE_ENV=production`
-- [ ] Use production MongoDB (Atlas)
-- [ ] Use Polygon mainnet RPC (not testnet)
-- [ ] Deploy smart contract to mainnet
-- [ ] Set strong `JWT_SECRET` & `MASTER_ENCRYPTION_KEY`
-- [ ] Enable HTTPS on frontend
-- [ ] Configure CORS for production domain
-- [ ] Set Razorpay to production mode
-- [ ] Enable rate limiting on all endpoints
-- [ ] Setup monitoring/logging
-- [ ] Database backups configured
-
----
-
-## 🐛 Troubleshooting
-
-### Backend won't connect to MongoDB
-```
-❌ Error: MongooseError
-✅ Solution: Check MONGO_URI in .env, ensure cluster IP whitelisted
-```
-
-### Contract not minting tickets
-```
-❌ Error: Contract call reverted
-✅ Solution: Verify CONTRACT_ADDRESS & ADMIN_PRIVATE_KEY, check balance
-```
-
-### QR code not scanning
-```
-❌ Error: TOTP verification failed
-✅ Solution: Ensure server time synced, qrSecret not corrupted
-```
-
-### Razorpay payment failing
-```
-❌ Error: Invalid key_id
-✅ Solution: Use test keys for development, check .env
-```
-
----
-
-## 🤝 Contributing
-
-Contributions welcome! Please:
-1. Fork the repo
-2. Create feature branch (`git checkout -b feature/your-feature`)
-3. Commit changes (`git commit -m "Add feature"`)
-4. Push to branch (`git push origin feature/your-feature`)
-5. Create Pull Request
-
----
-
-## 📄 License
-
-MIT License - See LICENSE file for details
-
----
-
-## 👨‍💻 Built by
-
-**FantomCode-2026 HashCoders** - BlockSeat Team
-
-**Questions?** Open an issue on GitHub
-   - `npm run dev`
-
-Backend runs at `http://localhost:5000`.
-
-## Frontend Setup
-
-1. Go to frontend:
-   - `cd frontend`
-2. Install dependencies:
-   - `npm install`
-3. Start frontend:
-   - `npm run dev`
-
-Frontend runs at `http://localhost:3000` or the Vite default port.
-
-## Required MongoDB Seed
-
-Create one event document in `events` with this data:
-
-```json
-{
-  "eventId": "Match-001",
-  "name": "RCB vs CSK",
-  "date": "2026-04-09T00:00:00.000Z",
-  "venue": "M. Chinnaswamy Stadium, Bangalore",
-  "totalSeats": 24,
-  "seats": [
-    { "seatId": "A1", "row": "A", "stand": "North", "price": 1500, "isTaken": false },
-    { "seatId": "A2", "row": "A", "stand": "North", "price": 1500, "isTaken": false },
-    { "seatId": "A3", "row": "A", "stand": "North", "price": 1500, "isTaken": false },
-    { "seatId": "A4", "row": "A", "stand": "North", "price": 1500, "isTaken": false },
-    { "seatId": "A5", "row": "A", "stand": "North", "price": 1500, "isTaken": false },
-    { "seatId": "A6", "row": "A", "stand": "North", "price": 1500, "isTaken": false },
-    { "seatId": "B1", "row": "B", "stand": "East", "price": 4000, "isTaken": false },
-    { "seatId": "B2", "row": "B", "stand": "East", "price": 4000, "isTaken": false },
-    { "seatId": "B3", "row": "B", "stand": "East", "price": 4000, "isTaken": false },
-    { "seatId": "B4", "row": "B", "stand": "East", "price": 4000, "isTaken": false },
-    { "seatId": "B5", "row": "B", "stand": "East", "price": 4000, "isTaken": false },
-    { "seatId": "B6", "row": "B", "stand": "East", "price": 4000, "isTaken": false },
-    { "seatId": "C1", "row": "C", "stand": "West", "price": 4000, "isTaken": false },
-    { "seatId": "C2", "row": "C", "stand": "West", "price": 4000, "isTaken": false },
-    { "seatId": "C3", "row": "C", "stand": "West", "price": 4000, "isTaken": false },
-    { "seatId": "C4", "row": "C", "stand": "West", "price": 4000, "isTaken": false },
-    { "seatId": "C5", "row": "C", "stand": "West", "price": 4000, "isTaken": false },
-    { "seatId": "C6", "row": "C", "stand": "West", "price": 4000, "isTaken": false },
-    { "seatId": "D1", "row": "D", "stand": "South", "price": 7000, "isTaken": false },
-    { "seatId": "D2", "row": "D", "stand": "South", "price": 7000, "isTaken": false },
-    { "seatId": "D3", "row": "D", "stand": "South", "price": 7000, "isTaken": false },
-    { "seatId": "D4", "row": "D", "stand": "South", "price": 7000, "isTaken": false },
-    { "seatId": "D5", "row": "D", "stand": "South", "price": 7000, "isTaken": false },
-    { "seatId": "D6", "row": "D", "stand": "South", "price": 7000, "isTaken": false }
-  ]
-}
-```
-
-## End-to-End Flow
-
-### 1) Login
-
-- Open `/login`
-- Enter phone number
-- Click **Send OTP**
-- Read the OTP from the backend console
-- Verify OTP
-- You are redirected to `/events/Match-001`
-
-### 2) Book Ticket
-
-- Select an available seat
-- Click **Book Now**
-- Complete Razorpay checkout
-- The ticket is minted on-chain and stored in MongoDB
-
-### 3) View QR
-
-- Open **My Tickets**
-- Click **View QR**
-- The QR payload is tied to the ticket record and rotates automatically
-- After transfer, the QR secret rotates so the old owner’s QR no longer works
-
-### 4) Transfer Ticket
-
-- Open **Transfer**
-- Enter the interested buyer’s BST ID
-- Send a transfer request
-- The buyer sees the request in **My Tickets**
-- The buyer can **Accept & Buy** or **Decline**
-- A second transfer request for the same ticket is blocked until the current one is resolved
-
-### 5) Verify Ticket
-
-- In **My Tickets**, click **Verify Ticket**
-- The app opens a page prefilled with the ticket’s `txHash` from MongoDB
-- You can open the Polygon Amoy explorer with that hash
-
-### 6) Gate Scan
-
-- Open `/gate-scanner` manually
-- This is a gate/admin utility page, not shown in the customer nav
-- Paste a QR image URL or upload a QR image
-- Decode the QR, then verify the ticket
-- A valid scan burns the ticket on entry and marks it used
-
-## Notes
-
-- `mint()` and `burnOnEntry()` are admin-only and run through the backend signer.
-- `resell()` enforces the resale cap and transfer window.
-- Each ticket now has a per-ticket QR secret stored in MongoDB.
-- On successful transfer, the backend updates:
-  - ticket ownership
-  - transfer count
-  - ticket `txHash`
-  - QR secret
-- Custodial user keys are AES-encrypted before storage in MongoDB.
-
-## Local Environment Files
-
-- [`backend/.env.example`](backend/.env.example)
-- [`blockchain/.env.example`](blockchain/.env.example)
+To scan tickets, sign in with a bootstrap admin phone, open **Organizer**, grant your BST ID the `gate` role, and open **Gate scanner** on a phone or a second browser.
+
+## Configuration
+
+Backend (`backend/.env`, validated by `backend/config/env.js`):
+
+| Variable | Required | Description |
+|---|---|---|
+| `NODE_ENV` | no | `development`, `test` or `production` |
+| `PORT` | no | Default 5000 |
+| `CORS_ORIGINS` | yes | Comma-separated allowed browser origins |
+| `TRUST_PROXY_HOPS` | no | Proxies in front of the API (1 on Render) |
+| `MONGO_URI` | yes | `mongodb://` or `mongodb+srv://` URI |
+| `JWT_SECRET`, `QR_TOKEN_SECRET`, `QUEUE_PASS_SECRET`, `OTP_HMAC_SECRET` | yes | 32+ characters each, all different |
+| `WALLET_ENCRYPTION_KEY` | yes | 64 hex characters (AES-256 key for custodial keys) |
+| `QR_TOKEN_TTL_SECONDS` | no | 10 to 120, default 30 |
+| `OTP_PROVIDER` | yes | `console` (not allowed in production), `demo` or `twilio` |
+| `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER` | with `twilio` | Twilio Messages API credentials |
+| `BOOTSTRAP_ADMIN_PHONES` | no | Phones that get the admin role on login |
+| `CHAIN_RPC_URL`, `CHAIN_ID` | yes | RPC endpoint; 31337 locally, 80002 for Amoy |
+| `CONTRACT_ADDRESS` | yes | Deployed `BlockSeatTicket` |
+| `OPERATOR_PRIVATE_KEY` | yes | Key with `OPERATOR_ROLE`; pays gas |
+| `GATE_PRIVATE_KEY` | no | Key with `GATE_ROLE`; defaults to the operator key |
+| `BLOCK_EXPLORER_URL` | no | For transaction links, e.g. `https://amoy.polygonscan.com` |
+| `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` | yes | Razorpay test keys |
+| `RAZORPAY_WEBHOOK_SECRET` | no | Enables `POST /webhooks/razorpay` (`payment.captured`) |
+| `SEAT_HOLD_MINUTES` | no | 2 to 30, default 10 |
+| `REDIS_URL` | no | Shared waiting room; in-memory when unset |
+| `CAPTCHA_ENABLED`, `TURNSTILE_SECRET_KEY` | no | Cloudflare Turnstile on OTP requests |
+
+Frontend (`frontend/.env`): `VITE_API_BASE_URL` (required for production builds; the build fails without it) and optional `VITE_TURNSTILE_SITE_KEY`.
+
+Contracts (`blockchain/.env`): `AMOY_RPC_URL`, `DEPLOYER_PRIVATE_KEY`, `OPERATOR_ADDRESS`, `GATE_ADDRESS`, optional `POLYGONSCAN_API_KEY`.
+
+## Testing
+
+| Suite | Command | Tests | What it covers |
+|---|---|---|---|
+| Contract | `cd blockchain && npx hardhat test` | 56 | Cap enforcement at and above the limit, organizer-only policy changes, soulbound seats, `transferFrom` and both `safeTransferFrom` overloads blocked for every caller, approvals disabled, seller signatures (wrong signer, wrong price, replay, expiry, buyer-specific, revocation, ERC-1271), payment-reference reuse, wallet limits, double entry, role checks; plus 6 tests that run the backend's chain service against the deployed contract |
+| Contract coverage | `npx hardhat coverage` | | 100% statements, functions and lines; 96.67% branches |
+| Gas | `REPORT_GAS=true npx hardhat test` | | Writes `gas-report.txt` |
+| API | `cd backend && npm test` | 84 | Jest + supertest on mongodb-memory-server with an in-memory chain that verifies the seller's EIP-712 signature and a fake Razorpay client under the real payment code |
+
+The API tests are written to catch the problems found in the original code: the hard-coded OTP `111111` is rejected; codes are single-use, expire, and lock after 5 attempts; a forged payment signature or a wrong captured amount mints nothing; client-supplied prices and token ids are ignored; confirming twice and a webhook redelivery mint once; non-resellable seats cannot be listed through the API; prices above the cap are refused before payment; `/gate/admit` needs the gate role; QR codes from a previous owner, expired or forged codes, and simultaneous double scans are rejected; the old debug and unauthenticated burn endpoints are gone. `npm run test:coverage` reports 80% line coverage for the API (the chain service is covered by the contract-side integration test instead).
+
+CI runs all of this on every pull request, checks that the ABI committed in `backend/chain/` matches the compiled contract, and builds the frontend.
+
+## Deployment
+
+Nothing in this version is deployed yet. These are the steps; none of them are automated.
+
+1. **Contract on Polygon Amoy.** Create a new deployer wallet and fund it with Amoy POL from a faucet (testnet gas is not free; deployment uses about 3M gas plus two role grants). Create separate operator and gate wallets and fund the operator, which pays for every mint, resale and event. Then:
+   ```bash
+   cd blockchain
+   # .env: AMOY_RPC_URL, DEPLOYER_PRIVATE_KEY, OPERATOR_ADDRESS, GATE_ADDRESS
+   npx hardhat run scripts/deploy.js --network amoy      # writes deployments/amoy.json
+   npx hardhat verify --network amoy <address> <deployer address>   # optional, needs POLYGONSCAN_API_KEY
+   ```
+2. **Database.** Create a MongoDB Atlas cluster and database user; use its `mongodb+srv://` URI as `MONGO_URI`. Indexes are created on startup.
+3. **API on Render.** Create a web service from `render.yaml` (root directory `backend`, health check `/ready`). Set every variable from the table: `CHAIN_ID=80002`, the Amoy RPC URL, the contract address, the operator and gate private keys, Razorpay test keys, freshly generated secrets, `CORS_ORIGINS` set to the frontend URL, and `OTP_PROVIDER` (`twilio` for real SMS, or `demo`, which the UI labels on every page). Run `npm run seed` once from a shell with the same environment if you want demo events, or create events from the Organizer page.
+4. **Razorpay webhook.** In the Razorpay dashboard (test mode), add `https://<api-host>/webhooks/razorpay` for `payment.captured` and set `RAZORPAY_WEBHOOK_SECRET`.
+5. **Frontend on Vercel.** Import the repository with **root directory `frontend`**, framework Vite, and set `VITE_API_BASE_URL` to the API URL. `frontend/vercel.json` rewrites routes to the SPA.
+
+## Limitations
+
+- **Payment is off-chain and operator-attested.** The contract checks the recorded price, not the money that moved (see [Trust model](#trust-model)). Seller payouts for resales are recorded but not disbursed; that would need Razorpay Route or an on-chain escrow.
+- **Custodial wallets.** The server holds every user's key. There is no key export or self-custody flow yet, although the contract supports self-custodied owners.
+- **Single-instance transaction sending.** Nonces are serialized per signer inside one process. Running several API instances against the same operator key would need a shared nonce manager or a job queue.
+- **Chain and database are not atomic.** A mint can succeed and the process can crash before the database is updated. Retries are safe (the chain service checks on-chain state before resending and the contract rejects duplicates), but there is no background reconciler; failed orders and failed refunds are listed at `GET /admin/orders/attention` for manual follow-up.
+- **Token ids come from a MongoDB counter.** Reusing a contract with a fresh database would collide with existing token ids; deploy a new contract with a new database.
+- **Demo OTP mode does not verify phone ownership.** It exists so a portfolio deployment can run without an SMS account and is labelled on every page. The Twilio adapter is unit-tested against a mocked HTTP API, not against a live Twilio account.
+- **Rotating QR codes stop screenshots, not live sharing.** A holder could show their live screen to someone else; burn-on-entry still limits that to one entry.
+- **Old data is not migrated.** Wallet keys use a new encryption format and seats live in their own collection, so this version starts from an empty database.

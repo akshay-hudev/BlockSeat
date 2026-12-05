@@ -1,230 +1,136 @@
-// GateScanner is an admin utility to scan QR codes (camera or image) and verify entry.
+// Gate staff scan the holder's rotating QR code. The API verifies the token, checks the on-chain
+// owner and burns the ticket; this page only shows the outcome.
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Html5Qrcode } from "html5-qrcode";
-import api from "../services/api";
+import api, { errorCode, errorMessage } from "../services/api";
+import { useAuth } from "../services/auth";
+import TxLink from "../components/TxLink";
+import { Alert } from "../components/StateViews";
 
-function GateScanner() {
-  const [tokenId, setTokenId] = useState("");
-  const [totpCode, setTotpCode] = useState("");
+const READER_ID = "gate-reader";
+const REASONS = {
+  TICKET_USED: "Already used: this ticket was admitted before.",
+  QR_EXPIRED: "Code expired: ask the holder to refresh their screen.",
+  QR_STALE: "Old code: this ticket was resold after the code was generated.",
+  QR_INVALID: "Not a BlockSeat ticket.",
+  OWNER_MISMATCH: "Ownership mismatch between the app and the blockchain. Send to the help desk.",
+  ADMISSION_IN_PROGRESS: "Being admitted at another gate right now.",
+};
+
+export default function GateScanner() {
+  const { hasRole } = useAuth();
   const [result, setResult] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [cameraError, setCameraError] = useState("");
   const [scanning, setScanning] = useState(false);
-  const [scanMessage, setScanMessage] = useState("");
-  const [verifying, setVerifying] = useState(false);
+  const [manual, setManual] = useState("");
+  const scanner = useRef(null);
+  const lastToken = useRef("");
 
-  const scannerRef = useRef(null);
-  const html5QrRef = useRef(null);
-
-  // Parse QR payload and populate fields.
-  const handleQrPayload = useCallback((raw) => {
-    let parsed;
+  const admit = useCallback(async (qrToken) => {
+    if (!qrToken || qrToken === lastToken.current) return;
+    lastToken.current = qrToken;
+    setBusy(true);
     try {
-      parsed = JSON.parse(raw);
-    } catch {
-      setScanMessage("QR payload is not valid JSON.");
-      return null;
+      const { data } = await api.post("/gate/admit", { qrToken });
+      setResult({ ok: true, data });
+    } catch (error) {
+      const code = errorCode(error);
+      setResult({ ok: false, message: REASONS[code] || errorMessage(error) });
+    } finally {
+      setBusy(false);
+      setTimeout(() => {
+        lastToken.current = "";
+      }, 3000);
     }
-    if (!parsed.tokenId || !parsed.totp) {
-      setScanMessage("QR missing tokenId or totp.");
-      return null;
-    }
-    setTokenId(String(parsed.tokenId));
-    setTotpCode(String(parsed.totp));
-    setScanMessage(`QR decoded — Token #${parsed.tokenId}`);
-    setResult(null);
-    return parsed;
   }, []);
 
-  // Verify ticket against backend.
-  const verify = useCallback(async (tid, totp) => {
-    const id = tid ?? tokenId;
-    const code = totp ?? totpCode;
-    if (!id || !code) {
-      setResult({ ok: false, text: "Token ID and TOTP Code are required." });
-      return;
-    }
-    setVerifying(true);
-    try {
-      const { data } = await api.post("/gate/verify", { tokenId: Number(id), totpCode: code });
-      setResult({ ok: true, text: `${data.status} — ${data.message}` });
-    } catch (error) {
-      const reason = error.response?.data?.reason || error.response?.data?.message || "Verification failed";
-      setResult({ ok: false, text: `INVALID — ${reason}` });
-    } finally {
-      setVerifying(false);
-    }
-  }, [tokenId, totpCode]);
-
-  // Start live camera scanning.
-  const startCamera = useCallback(async () => {
-    if (html5QrRef.current) return;
-    setScanMessage("");
-    setResult(null);
-
-    const scanner = new Html5Qrcode("gate-scanner-region");
-    html5QrRef.current = scanner;
-
-    try {
-      await scanner.start(
-        { facingMode: "environment" },
-        { fps: 10, qrbox: { width: 250, height: 250 } },
-        async (decodedText) => {
-          // Auto-verify on successful scan.
-          const parsed = handleQrPayload(decodedText);
-          if (parsed) {
-            await stopCamera();
-            verify(String(parsed.tokenId), String(parsed.totp));
-          }
-        },
-        () => {} // ignore per-frame errors
-      );
-      setScanning(true);
-    } catch (err) {
-      html5QrRef.current = null;
-      setScanMessage(
-        err.toString().includes("NotAllowedError")
-          ? "Camera permission denied. Use image upload instead."
-          : `Camera failed: ${err.message || err}`
-      );
-    }
-  }, [handleQrPayload, verify]);
-
-  // Stop camera.
-  const stopCamera = useCallback(async () => {
-    if (html5QrRef.current) {
-      try {
-        await html5QrRef.current.stop();
-      } catch { /* already stopped */ }
-      html5QrRef.current = null;
-    }
+  const stop = useCallback(async () => {
+    if (scanner.current?.isScanning) await scanner.current.stop();
     setScanning(false);
   }, []);
 
-  // Scan from uploaded image file.
-  const handleFileUpload = useCallback(async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    await stopCamera();
-    setScanMessage("Scanning image...");
-    setResult(null);
-
-    const scanner = new Html5Qrcode("gate-scanner-region");
+  async function start() {
+    setCameraError("");
     try {
-      const decoded = await scanner.scanFile(file, true);
-      handleQrPayload(decoded);
-    } catch {
-      setScanMessage("No QR code found in the image.");
-    } finally {
-      scanner.clear();
+      scanner.current ??= new Html5Qrcode(READER_ID);
+      await scanner.current.start({ facingMode: "environment" }, { fps: 10, qrbox: 240 }, (text) => admit(text), () => {});
+      setScanning(true);
+    } catch (error) {
+      setCameraError(`Camera unavailable: ${error?.message || error}. Use manual entry below.`);
     }
-  }, [stopCamera, handleQrPayload]);
+  }
 
-  // Cleanup camera on unmount.
-  useEffect(() => {
-    return () => {
-      if (html5QrRef.current) {
-        html5QrRef.current.stop().catch(() => {});
-      }
-    };
-  }, []);
+  useEffect(() => () => {
+    stop();
+  }, [stop]);
 
-  // Reset for next scan.
-  const resetScanner = () => {
-    setTokenId("");
-    setTotpCode("");
-    setResult(null);
-    setScanMessage("");
-  };
+  if (!hasRole("gate")) {
+    return <Alert tone="warning">The gate scanner is for gate staff. Ask an admin to grant your account the gate role.</Alert>;
+  }
 
   return (
-    <div className="layout-split">
-      <section className="hero-card">
-        <span className="eyebrow">Entry control</span>
-        <h1 className="title">Gate scanner</h1>
-        <p className="subtitle">
-          Point the camera at the attendee's QR code or upload a screenshot. The ticket is verified automatically.
-        </p>
+    <div style={{ maxWidth: 560, margin: "0 auto" }} className="stack">
+      <div className="page-header">
+        <h1>Gate scanner</h1>
+        <p>Scan the holder&apos;s entry QR. A valid ticket is burned on-chain and cannot be scanned again.</p>
+      </div>
 
-        <div className="scanner-frame" style={{ marginTop: 20, position: "relative" }}>
-          <div id="gate-scanner-region" ref={scannerRef} style={{ width: "100%", minHeight: 260 }} />
-          {!scanning && (
-            <div className="scanner-lens" style={{ pointerEvents: "none" }} />
-          )}
-        </div>
-
-        <div style={{ display: "flex", gap: 10, marginTop: 14, flexWrap: "wrap" }}>
-          {!scanning ? (
-            <button type="button" className="btn btn-primary" onClick={startCamera}>
-              Start Camera
-            </button>
-          ) : (
-            <button type="button" className="btn btn-secondary" onClick={stopCamera}>
-              Stop Camera
-            </button>
-          )}
-          <label className="btn btn-secondary" style={{ cursor: "pointer", margin: 0 }}>
-            Upload Image
-            <input
-              type="file"
-              accept="image/*"
-              onChange={handleFileUpload}
-              style={{ display: "none" }}
-            />
-          </label>
-        </div>
-
-        <p className="hint" style={{ marginTop: 14 }}>
-          This tool is intentionally not exposed in the customer navigation.
-        </p>
-      </section>
-
-      <aside className="section">
-        <div className="section-header">
-          <div>
-            <h2 className="section-title">Ticket verification</h2>
-            <p className="section-copy">Fields auto-fill when a QR is scanned. You can also enter values manually.</p>
+      <div aria-live="assertive">
+        {busy && <Alert tone="info">Checking ticket…</Alert>}
+        {result?.ok && (
+          <div className="scan-result ok">
+            <h2>Admit</h2>
+            <p>
+              {result.data.eventName} · seat <strong>{result.data.seat}</strong> · token #{result.data.tokenId}
+            </p>
+            <TxLink hash={result.data.txHash} label="Burn" />
           </div>
-        </div>
+        )}
+        {result && !result.ok && (
+          <div className="scan-result fail">
+            <h2>Do not admit</h2>
+            <p>{result.message}</p>
+          </div>
+        )}
+      </div>
 
-        <div className="form-grid">
-          {scanMessage && <div className="alert">{scanMessage}</div>}
-
-          <input
-            className="input"
-            value={tokenId}
-            onChange={(e) => setTokenId(e.target.value)}
-            placeholder="Token ID"
-          />
-          <input
-            className="input"
-            value={totpCode}
-            onChange={(e) => setTotpCode(e.target.value)}
-            placeholder="TOTP Code"
-          />
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => verify()}
-            disabled={verifying || !tokenId || !totpCode}
-          >
-            {verifying ? "Verifying..." : "Verify Ticket"}
+      <div className="card stack">
+        <div id={READER_ID} className="scanner-view" aria-label="Camera preview" />
+        {cameraError && <Alert tone="error">{cameraError}</Alert>}
+        {scanning ? (
+          <button type="button" className="btn btn-secondary btn-block" onClick={stop}>
+            Stop camera
           </button>
+        ) : (
+          <button type="button" className="btn btn-primary btn-block" onClick={start}>
+            Start camera
+          </button>
+        )}
+      </div>
 
-          {result && (
-            <div className={`alert ${result.ok ? "success" : "error"}`}>
-              {result.text}
-            </div>
-          )}
-
-          {result && (
-            <button type="button" className="btn btn-secondary" onClick={resetScanner}>
-              Scan Next
-            </button>
-          )}
+      <form
+        className="card"
+        onSubmit={(e) => {
+          e.preventDefault();
+          admit(manual.trim());
+        }}
+      >
+        <div className="field">
+          <label htmlFor="manual-token">Manual entry</label>
+          <textarea
+            id="manual-token"
+            className="input mono"
+            rows={3}
+            value={manual}
+            onChange={(e) => setManual(e.target.value)}
+            placeholder="Paste the QR token if the camera cannot read it"
+          />
         </div>
-      </aside>
+        <button type="submit" className="btn btn-secondary" disabled={!manual.trim() || busy}>
+          Check ticket
+        </button>
+      </form>
     </div>
   );
 }
-
-export default GateScanner;

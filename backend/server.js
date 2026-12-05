@@ -1,49 +1,60 @@
-// Main Express server bootstraps DB, middleware, and all API route groups.
+// Process entry point: validate config, connect to MongoDB, wire real dependencies, serve,
+// and shut down cleanly on SIGTERM (Render and most platforms send it before stopping).
 const path = require("path");
-require("dotenv").config({ path: path.join(__dirname, ".env") });
-const validateEnv = require("./config/validateEnv");
-validateEnv();
+require("dotenv").config({ path: path.join(__dirname, ".env"), quiet: true });
 
-const express = require("express");
-const cors = require("cors");
-const connectDB = require("./config/db");
-//const { logger, httpLogger } = require("./config/logger");
-const { globalLimiter } = require("./middleware/rateLimiter");
+const { loadConfig, ConfigError } = require("./config/env");
+const { logger } = require("./config/logger");
 
-const authRoutes = require("./routes/auth");
-const adminRoutes = require("./routes/admin");
-const queueRoutes = require("./routes/queue");
-const eventsRoutes = require("./routes/events");
-const paymentRoutes = require("./routes/payment");
-const ticketsRoutes = require("./routes/tickets");
-const transferRoutes = require("./routes/transfer");
-const gateRoutes = require("./routes/gate");
+let config;
+try {
+  config = loadConfig();
+} catch (error) {
+  if (error instanceof ConfigError) {
+    logger.fatal({ issues: error.issues }, "invalid configuration; refusing to start");
+    process.exit(1);
+  }
+  throw error;
+}
 
-const app = express();
-const PORT = process.env.PORT || 5000;
+const { connectDB, disconnectDB } = require("./config/db");
+const { createApp } = require("./app");
+const { createChainService } = require("./services/chain");
+const { createPaymentService } = require("./services/payments");
+const { createReconciler } = require("./services/reconciler");
 
-connectDB();
+async function main() {
+  await connectDB(config.mongoUri);
+  const chain = createChainService(config.chain);
+  const payments = createPaymentService(config.razorpay);
+  const app = createApp({ config, chain, payments });
 
-const corsOrigins = process.env.CORS_ORIGINS
-  ? process.env.CORS_ORIGINS.split(",").map((o) => o.trim())
-  : ["http://localhost:3000", "http://localhost:3001"];
-app.use(cors({ origin: corsOrigins }));
-app.use(express.json());
-//app.use(httpLogger);
-app.use(globalLimiter);
+  const { orders, resale } = app.locals.deps;
+  const reconciler = createReconciler({ orders, resale, payments, logger, intervalMs: config.reconcileIntervalMs });
+  reconciler.start();
 
-// Health route helps quick sanity checks.
-app.get("/health", (req, res) => res.json({ status: "ok", service: "BlockSeat Backend" }));
+  if (config.otp.provider === "demo") {
+    logger.warn("OTP_PROVIDER=demo: login codes are shown in the browser and phone ownership is NOT verified");
+  }
 
-app.use("/auth", authRoutes);
-app.use("/admin", adminRoutes);
-app.use("/queue", queueRoutes);
-app.use("/events", eventsRoutes);
-app.use("/payment", paymentRoutes);
-app.use("/tickets", ticketsRoutes);
-app.use("/", transferRoutes);
-app.use("/gate", gateRoutes);
+  const server = app.listen(config.port, () => {
+    logger.info({ port: config.port, env: config.env, operator: chain.operatorAddress }, "BlockSeat API listening");
+  });
 
-app.listen(PORT, () => {
-  console.log(`BlockSeat backend listening on http://localhost:${PORT}`);
+  const shutdown = (signal) => {
+    logger.info({ signal }, "shutting down");
+    reconciler.stop();
+    server.close(async () => {
+      await disconnectDB();
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 10_000).unref();
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+}
+
+main().catch((error) => {
+  logger.fatal({ err: error }, "failed to start");
+  process.exit(1);
 });

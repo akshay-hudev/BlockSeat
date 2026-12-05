@@ -1,74 +1,85 @@
-// Gate routes verify live QR/TOTP and burn ticket entry status.
+// Gate scanning: verify the rotating QR token, cross-check ownership on-chain, burn on entry.
 const express = require("express");
-const { contract } = require("../config/blockchain");
 const Ticket = require("../models/Ticket");
-const { deriveLegacySecret, verifyTOTP } = require("../utils/totpHelper");
-const { sendWithRetry } = require("../utils/txRetry");
+const Event = require("../models/Event");
+const Listing = require("../models/Listing");
+const errors = require("../lib/errors");
 const validate = require("../middleware/validate");
-const { gateVerifySchema, gateBurnSchema } = require("../schemas/gateSchema");
+const { admitSchema } = require("../schemas/gateSchema");
 
-const router = express.Router();
+const STALE_ADMISSION_MS = 2 * 60 * 1000;
 
-router.post("/verify", validate(gateVerifySchema), async (req, res) => {
-  try {
-    const { tokenId, totpCode } = req.body;
+module.exports = ({ auth, chain, qrTokens, limiters }) => {
+  const router = express.Router();
 
-    const ticket = await Ticket.findOne({ tokenId: Number(tokenId) });
-    if (!ticket) return res.status(400).json({ status: "INVALID", reason: "Ticket not found in DB" });
-
-    // (1) Validate TOTP freshness and authenticity.
-    const qrSecret = ticket.qrSecret || deriveLegacySecret(tokenId);
-    if (!(await verifyTOTP(qrSecret, tokenId, totpCode))) {
-      return res.status(400).json({ status: "INVALID", reason: "Invalid TOTP" });
-    }
-
-    // (2) Ensure token exists and can resolve owner on-chain.
-    let onChainOwner;
+  router.post("/admit", auth.requireAuth, auth.requireRole("gate"), limiters.gate, validate(admitSchema), async (req, res) => {
+    let claims;
     try {
-      onChainOwner = await contract.ownerOf(Number(tokenId));
+      claims = qrTokens.verify(req.valid.body.qrToken);
     } catch (error) {
-      return res.status(400).json({ status: "INVALID", reason: "Token does not exist on-chain" });
+      if (error.name === "TokenExpiredError") {
+        throw errors.badRequest("QR code has expired. Ask the holder to refresh it.", undefined, "QR_EXPIRED");
+      }
+      throw errors.badRequest("QR code is not a valid BlockSeat ticket", undefined, "QR_INVALID");
     }
 
-    // (3) Verify on-chain owner matches backend owner wallet record.
-    if (ticket.ownerWalletAddress.toLowerCase() !== onChainOwner.toLowerCase()) {
-      return res.status(400).json({ status: "INVALID", reason: "Owner mismatch" });
+    const ticket = await Ticket.findOne({ tokenId: claims.tokenId }).lean();
+    if (!ticket) throw errors.badRequest("QR code is not a valid BlockSeat ticket", undefined, "QR_INVALID");
+    if (ticket.isUsed) {
+      throw errors.conflict("Ticket was already used", { admittedAt: ticket.admission?.admittedAt }, "TICKET_USED");
+    }
+    if (claims.version !== ticket.qrVersion || claims.ownerBstId !== ticket.ownerBstId) {
+      throw errors.badRequest("QR code belongs to a previous owner of this ticket", undefined, "QR_STALE");
     }
 
-    // (4) Ensure ticket is not already used in either source of truth.
-    const chainData = await contract.getTicketData(Number(tokenId));
-    if (Boolean(chainData.isUsed) || ticket.isUsed) {
-      return res.status(400).json({ status: "INVALID", reason: "Already Used" });
+    const onChainOwner = await chain.ownerOf(ticket.tokenId);
+    if (!onChainOwner || onChainOwner.toLowerCase() !== ticket.ownerWalletAddress.toLowerCase()) {
+      throw errors.conflict("On-chain owner does not match this ticket's holder", undefined, "OWNER_MISMATCH");
     }
 
-    // Mark ticket used as part of successful gate verify flow.
-    const { tx } = await sendWithRetry(
-      () => contract.burnOnEntry(Number(tokenId)),
-      { label: `burn-verify-${tokenId}` }
+    // Claim the admission atomically so two scanners cannot admit the same ticket at once.
+    const now = new Date();
+    const claimed = await Ticket.findOneAndUpdate(
+      {
+        tokenId: ticket.tokenId,
+        isUsed: false,
+        $or: [{ "admission.state": "none" }, { "admission.state": "pending", "admission.startedAt": { $lte: new Date(now - STALE_ADMISSION_MS) } }],
+      },
+      { $set: { "admission.state": "pending", "admission.startedAt": now } },
+      { new: true }
+    ).lean();
+    if (!claimed) throw errors.conflict("This ticket is being admitted at another gate", undefined, "ADMISSION_IN_PROGRESS");
+
+    let txHash;
+    try {
+      ({ txHash } = await chain.admitAndBurn(ticket.tokenId));
+    } catch (error) {
+      await Ticket.updateOne({ tokenId: ticket.tokenId }, { $set: { "admission.state": "none", "admission.startedAt": null } });
+      req.log.error({ err: error, tokenId: ticket.tokenId }, "burn on entry failed");
+      throw errors.badGateway("Could not record entry on-chain. Please scan again.", undefined, "CHAIN_UNAVAILABLE");
+    }
+
+    await Ticket.updateOne(
+      { tokenId: ticket.tokenId },
+      {
+        $set: {
+          isUsed: true,
+          "admission.state": "done",
+          "admission.admittedAt": new Date(),
+          "admission.admittedBy": req.user.bstId,
+          "admission.txHash": txHash,
+        },
+      }
     );
-    ticket.isUsed = true;
-    await ticket.save();
-
-    return res.json({ status: "VALID", message: "WELCOME IN", txHash: tx.hash });
-  } catch (error) {
-    return res.status(500).json({ status: "INVALID", reason: error.message });
-  }
-});
-
-router.post("/burn", validate(gateBurnSchema), async (req, res) => {
-  try {
-    const { tokenId } = req.body;
-
-    const { tx } = await sendWithRetry(
-      () => contract.burnOnEntry(Number(tokenId)),
-      { label: `burn-${tokenId}` }
+    // A used ticket can no longer be sold; withdraw any open listing for it.
+    await Listing.updateMany(
+      { tokenId: ticket.tokenId, active: true, status: "listed" },
+      { $set: { status: "cancelled", active: false, failureReason: "ticket used at the gate" } }
     );
+    const event = await Event.findOne({ eventId: ticket.eventId }).select("name").lean();
+    req.log.info({ tokenId: ticket.tokenId, gate: req.user.bstId }, "ticket admitted");
+    res.json({ status: "ADMITTED", tokenId: ticket.tokenId, seat: ticket.seat, eventName: event?.name ?? ticket.eventId, txHash });
+  });
 
-    await Ticket.updateOne({ tokenId: Number(tokenId) }, { $set: { isUsed: true } });
-    return res.json({ message: "Ticket burned on entry", txHash: tx.hash });
-  } catch (error) {
-    return res.status(500).json({ message: "Burn failed", error: error.message });
-  }
-});
-
-module.exports = router;
+  return router;
+};
