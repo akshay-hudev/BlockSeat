@@ -19,6 +19,7 @@ const listingSchema = new mongoose.Schema(
     // True while the listing can still change hands; a partial unique index allows one per ticket.
     active: { type: Boolean, default: true },
     authorization: {
+      tokenId: { type: String, required: true },
       buyer: { type: String, required: true },
       price: { type: String, required: true },
       nonce: { type: String, required: true },

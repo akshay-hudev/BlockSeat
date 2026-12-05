@@ -192,7 +192,6 @@ function createResaleService({ chain, payments, wallets }) {
   async function settle({ listingId, razorpayOrderId, paymentId, buyerBstId }) {
     let listing = await Listing.findById(listingId).lean();
     if (!listing) throw errors.notFound("Listing not found");
-    if (buyerBstId && listing.reservedBy && listing.reservedBy !== buyerBstId) throw errors.notFound("Listing not found");
 
     if (listing.status === "sold" && listing.paymentId === paymentId) return listing;
     if (listing.razorpayOrderId !== razorpayOrderId || !["reserved", "paid"].includes(listing.status)) {
@@ -204,6 +203,9 @@ function createResaleService({ chain, payments, wallets }) {
         "LISTING_UNAVAILABLE"
       );
     }
+
+    // The payment matches the listing's current order, so it must come from the reserving buyer.
+    if (buyerBstId && listing.reservedBy !== buyerBstId) throw errors.notFound("Listing not found");
 
     if (!listing.paymentId) {
       const check = await payments.assertCaptured({ paymentId, orderId: razorpayOrderId, amountPaise: listing.pricePaise });

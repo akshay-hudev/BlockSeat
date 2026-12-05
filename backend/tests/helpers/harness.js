@@ -14,7 +14,7 @@ let mongo;
 let phoneCounter = 0;
 
 async function startDatabase() {
-  mongo = await MongoMemoryServer.create();
+  mongo = await MongoMemoryServer.create({ instance: { launchTimeout: 60_000 } });
   await mongoose.connect(mongo.getUri());
   await Promise.all(Object.values(mongoose.models).map((model) => model.syncIndexes()));
 }
