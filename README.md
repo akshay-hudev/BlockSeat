@@ -4,7 +4,7 @@ Event tickets as NFTs on Polygon, where the anti-scalping rules are enforced by 
 
 > **Credit.** BlockSeat was originally developed with **H M Ajay** and **BKS**. H M Ajay led the original repository and wrote the first contract, OTP login, Razorpay integration and deployment setup; BKS wrote the Redis waiting room and CAPTCHA check; H M Akshay wrote the validation, transaction-retry and test layer, the non-resellable seat flag and owner verification. That history is preserved in this repository.
 >
-> **This version adds** on-chain enforcement (OpenZeppelin 5 contract with per-event organizer roles, a basis-point resale cap, soulbound seats, operator-attested resale with seller signatures, burn on entry), payment-bound idempotent minting, a real OTP flow, gate-role authorization with server-signed rotating QR codes, a rebuilt frontend, 139 automated tests and CI.
+> **This version adds** on-chain enforcement (OpenZeppelin 5 contract with per-event organizer roles, a basis-point resale cap, soulbound seats, operator-attested resale with seller signatures, burn on entry), payment-bound idempotent minting, a real OTP flow, gate-role authorization with server-signed rotating QR codes, a rebuilt frontend, 140 automated tests and CI.
 
 ## Contents
 
@@ -218,7 +218,7 @@ Contracts (`blockchain/.env`): `AMOY_RPC_URL`, `DEPLOYER_PRIVATE_KEY`, `OPERATOR
 | Contract | `cd blockchain && npx hardhat test` | 56 | Cap enforcement at and above the limit, organizer-only policy changes, soulbound seats, `transferFrom` and both `safeTransferFrom` overloads blocked for every caller, approvals disabled, seller signatures (wrong signer, wrong price, replay, expiry, buyer-specific, revocation, ERC-1271), payment-reference reuse, wallet limits, double entry, role checks; plus 6 tests that run the backend's chain service against the deployed contract |
 | Contract coverage | `npx hardhat coverage` | | 100% statements, functions and lines; 96.67% branches |
 | Gas | `REPORT_GAS=true npx hardhat test` | | Writes `gas-report.txt` |
-| API | `cd backend && npm test` | 83 | Jest + supertest on mongodb-memory-server with an in-memory chain that verifies the seller's EIP-712 signature and a fake Razorpay client under the real payment code |
+| API | `cd backend && npm test` | 84 | Jest + supertest on mongodb-memory-server with an in-memory chain that verifies the seller's EIP-712 signature and a fake Razorpay client under the real payment code |
 
 The API tests are written to catch the problems found in the original code: the hard-coded OTP `111111` is rejected; codes are single-use, expire, and lock after 5 attempts; a forged payment signature or a wrong captured amount mints nothing; client-supplied prices and token ids are ignored; confirming twice and a webhook redelivery mint once; non-resellable seats cannot be listed through the API; prices above the cap are refused before payment; `/gate/admit` needs the gate role; QR codes from a previous owner, expired or forged codes, and simultaneous double scans are rejected; the old debug and unauthenticated burn endpoints are gone. `npm run test:coverage` reports 80% line coverage for the API (the chain service is covered by the contract-side integration test instead).
 
