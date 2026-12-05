@@ -22,7 +22,9 @@ module.exports = ({ config, auth, otp, wallets, limiters }) => {
         const captcha = await verifyCaptcha({ token: captchaToken, remoteIp: req.ip });
         if (!captcha.ok) throw errors.badRequest("CAPTCHA verification failed", undefined, "CAPTCHA_FAILED");
       }
-      const result = await otp.request(phone);
+      const staff =
+        config.bootstrapAdminPhones.includes(phone) || Boolean(await User.exists({ phone, "roles.0": { $exists: true } }));
+      const result = await otp.request(phone, { staff });
       res.status(202).json({ message: "Code sent", phoneHint: `+91 ******${phone.slice(-4)}`, ...result });
     }
   );

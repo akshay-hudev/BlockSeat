@@ -1,9 +1,15 @@
 // Phone OTP challenges: random 6-digit codes, stored only as an HMAC, valid for 5 minutes,
 // at most 5 guesses per code, a 30 s resend cooldown and 5 codes per phone per hour.
+//
+// In demo mode the code is returned to the browser, which proves nothing about phone ownership.
+// That is acceptable for customer accounts on a test deployment, but not for staff: otherwise
+// anyone who learns an admin's or gate operator's number could sign in as them. Staff codes are
+// therefore never revealed; they are written to the server log, which only the operator can read.
 const crypto = require("crypto");
 const OtpChallenge = require("../../models/OtpChallenge");
 const errors = require("../../lib/errors");
 const { logger } = require("../../config/logger");
+const { maskPhone } = require("./providers");
 
 const CODE_TTL_MS = 5 * 60 * 1000;
 const RESEND_COOLDOWN_MS = 30 * 1000;
@@ -19,7 +25,8 @@ function createOtpService({ hmacSecret, provider, now = () => Date.now() }) {
     return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
   };
 
-  async function request(phone) {
+  /** @param {{ staff?: boolean }} options staff: the phone belongs to an admin or gate account. */
+  async function request(phone, { staff = false } = {}) {
     const current = now();
     const existing = await OtpChallenge.findOne({ phone }).lean();
 
@@ -62,8 +69,13 @@ function createOtpService({ hmacSecret, provider, now = () => Date.now() }) {
       throw error;
     }
 
+    const reveal = provider.revealsCode && !staff;
     try {
-      await provider.send(phone, code);
+      if (provider.revealsCode && staff) {
+        logger.warn({ phone: maskPhone(phone), staffLoginCode: code }, "demo mode: staff login code written to the server log only");
+      } else {
+        await provider.send(phone, code);
+      }
     } catch (error) {
       logger.error({ err: error, provider: provider.name }, "OTP delivery failed");
       await OtpChallenge.updateOne({ phone }, { $set: { codeHash: null } });
@@ -73,7 +85,7 @@ function createOtpService({ hmacSecret, provider, now = () => Date.now() }) {
     return {
       expiresInSeconds: CODE_TTL_MS / 1000,
       resendAfterSeconds: RESEND_COOLDOWN_MS / 1000,
-      ...(provider.revealsCode ? { demoCode: code } : {}),
+      ...(reveal ? { demoCode: code } : {}),
     };
   }
 

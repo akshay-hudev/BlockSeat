@@ -41,7 +41,8 @@ const httpLogger = pinoHttp({
   },
   autoLogging: { ignore: (req) => req.url === "/health" },
   serializers: {
-    req: (req) => ({ id: req.id, method: req.method, url: req.url }),
+    // ip is Express's req.ip, which honours TRUST_PROXY_HOPS; logging it makes the proxy setting checkable.
+    req: (req) => ({ id: req.id, method: req.method, url: req.url, ip: req.raw?.ip }),
     res: (res) => ({ statusCode: res.statusCode }),
   },
 });

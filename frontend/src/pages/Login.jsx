@@ -132,6 +132,12 @@ export default function Login() {
                 Demo mode: SMS is disabled, so your code is <strong className="mono">{demoCode}</strong>.
               </Alert>
             )}
+            {!demoCode && config?.otpDemoMode && (
+              <Alert tone="info">
+                Demo mode: staff accounts (admin and gate) never get an on-screen code. The operator reads it from the
+                server log.
+              </Alert>
+            )}
             <div className="field">
               <label htmlFor="code">6-digit code</label>
               <input

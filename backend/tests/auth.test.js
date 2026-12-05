@@ -107,6 +107,22 @@ describe("OTP login", () => {
     expect(statuses[5]).toBe(429);
   });
 
+  it("keys rate limits on the client address seen by the trusted proxy, not on spoofable headers", async () => {
+    // Behind one proxy (Render), the proxy appends the real client address as the last
+    // X-Forwarded-For entry; anything to its left came from the client and is ignored.
+    const proxied = buildHarness({ TRUST_PROXY_HOPS: "1" });
+    const send = (xff) => proxied.api.post("/auth/otp/request").set("X-Forwarded-For", xff).send({ phone: "9123456781" });
+    const statuses = [];
+    for (let i = 0; i < 6; i += 1) {
+      await OtpChallenge.deleteMany({});
+      statuses.push((await send(`10.0.0.${i}, 203.0.113.9`)).status);
+    }
+    expect(statuses).toEqual([202, 202, 202, 202, 202, 429]);
+
+    await OtpChallenge.deleteMany({});
+    expect((await send("203.0.113.10")).status).toBe(202); // a different client has its own budget
+  });
+
   it("validates input", async () => {
     const res = await h.api.post("/auth/otp/request").send({ phone: "12345" }).expect(400);
     expect(res.body.error.code).toBe("VALIDATION_FAILED");
@@ -125,6 +141,25 @@ describe("OTP login", () => {
     const meta = await request.get("/config").expect(200);
     expect(meta.body.otpDemoMode).toBe(true);
     await request.post("/auth/otp/verify").send({ phone: "9988776655", code: res.body.demoCode }).expect(200);
+  });
+
+  it("never reveals a staff account's code in demo mode", async () => {
+    const demo = buildHarness({ OTP_PROVIDER: "demo", BOOTSTRAP_ADMIN_PHONES: "9111111111" });
+    const { createApp } = require("../app");
+    const app = createApp({ config: demo.config, chain: demo.chain, payments: demo.payments });
+    const request = require("supertest")(app);
+
+    const admin = await request.post("/auth/otp/request").send({ phone: "9111111111" }).expect(202);
+    expect(admin.body.demoCode).toBeUndefined();
+    await request.post("/auth/otp/verify").send({ phone: "9111111111", code: "000000" }).expect(400);
+
+    // A customer later promoted to gate staff loses the on-screen code too.
+    const first = await request.post("/auth/otp/request").send({ phone: "9222222222" }).expect(202);
+    await request.post("/auth/otp/verify").send({ phone: "9222222222", code: first.body.demoCode }).expect(200);
+    await User.updateOne({ phone: "9222222222" }, { $set: { roles: ["gate"] } });
+    await OtpChallenge.updateOne({ phone: "9222222222" }, { $set: { lastSentAt: new Date(0) } });
+    const again = await request.post("/auth/otp/request").send({ phone: "9222222222" }).expect(202);
+    expect(again.body.demoCode).toBeUndefined();
   });
 
   it("grants the admin role to bootstrap admin phones on login", async () => {
