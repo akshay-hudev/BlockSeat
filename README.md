@@ -261,7 +261,7 @@ The live demo (see the top of this page) was deployed with these steps. None of 
 2. **Database.** Create a MongoDB Atlas cluster and database user; use its `mongodb+srv://` URI as `MONGO_URI`. Indexes are created on startup.
 3. **API on Render.** Create a web service from `render.yaml` (root directory `backend`, health check `/ready`). Set every variable from the table: `CHAIN_ID=80002`, the Amoy RPC URL, the contract address, the operator and gate private keys, Razorpay test keys, freshly generated secrets, `CORS_ORIGINS` set to the frontend URL, and `OTP_PROVIDER` (`twilio` for real SMS, or `demo`, which the UI labels on every page). Run `npm run seed` once from a shell with the same environment if you want demo events, or create events from the Organizer page.
 4. **Razorpay webhook (optional).** Purchases complete without it. To confirm them faster when a buyer closes the tab, add in the Razorpay dashboard (test mode) `https://<api-host>/webhooks/razorpay` for `payment.captured` and set `RAZORPAY_WEBHOOK_SECRET`.
-5. **Frontend on Vercel.** Import the repository with **root directory `frontend`**, framework Vite, and set `VITE_API_BASE_URL` to the API URL. `frontend/vercel.json` rewrites routes to the SPA.
+5. **Frontend on Vercel.** Import the repository with **root directory `frontend`**, framework Vite, and set `VITE_API_BASE_URL` to the API URL. Set the production branch to `canonical-main` (Settings → Environments → Production → Branch Tracking) so every push to it deploys automatically. `frontend/vercel.json` rewrites routes to the SPA.
 
 ## Limitations
 
@@ -272,6 +272,5 @@ The live demo (see the top of this page) was deployed with these steps. None of 
 - **Token ids come from a MongoDB counter.** Reusing a contract with a fresh database would collide with existing token ids; deploy a new contract with a new database.
 - **Demo OTP mode does not verify phone ownership.** It exists so a portfolio deployment can run without an SMS account and is labelled on every page. The Twilio adapter is unit-tested against a mocked HTTP API, not against a live Twilio account.
 - **The demo operator wallet pays every mint, resale and burn.** Anyone can sign in and buy test tickets, so the testnet POL can be drained; top it up from an Amoy faucet. Production would add per-account purchase limits and separate funded keys.
-- **Vercel tracks the old `main` branch for production.** The live frontend was deployed from `canonical-main` explicitly; set the project's production branch to `canonical-main` so pushes deploy automatically.
 - **Rotating QR codes stop screenshots, not live sharing.** A holder could show their live screen to someone else; burn-on-entry still limits that to one entry.
 - **Old data is not migrated.** Wallet keys use a new encryption format and seats live in their own collection, so this version starts from an empty database.
