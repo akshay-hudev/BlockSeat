@@ -1,172 +1,166 @@
 import React, { useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
-import BrandLogo from "../components/BrandLogo";
-import api from "../services/api";
+import { useLocation, useNavigate } from "react-router-dom";
+import api, { errorMessage } from "../services/api";
 import { signIn } from "../services/auth";
+import { useAppConfig } from "../hooks/useAppConfig";
+import { Alert } from "../components/StateViews";
 
-function Login() {
-  const [phone, setPhone] = useState("");
-  const [otp, setOtp] = useState("");
-  const [otpRequested, setOtpRequested] = useState(false);
-  const [message, setMessage] = useState("");
-  const [bstId, setBstId] = useState("");
-  const [captchaToken, setCaptchaToken] = useState("");
-  const [isCaptchaReady, setIsCaptchaReady] = useState(false);
-  const [isSendingOtp, setIsSendingOtp] = useState(false);
-  const captchaRef = useRef(null);
-  const widgetIdRef = useRef(null);
-  const turnstileSiteKey = import.meta.env.VITE_TURNSTILE_SITE_KEY || "";
+const TURNSTILE_SRC = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+const SITE_KEY = import.meta.env.VITE_TURNSTILE_SITE_KEY;
+
+function useTurnstile(enabled, containerRef) {
+  const [token, setToken] = useState("");
+  useEffect(() => {
+    if (!enabled || !SITE_KEY || !containerRef.current) return undefined;
+    let widgetId;
+    const render = () => {
+      widgetId = window.turnstile.render(containerRef.current, { sitekey: SITE_KEY, callback: setToken });
+    };
+    if (window.turnstile) render();
+    else {
+      const script = document.createElement("script");
+      script.src = TURNSTILE_SRC;
+      script.async = true;
+      script.onload = render;
+      document.body.appendChild(script);
+    }
+    return () => widgetId !== undefined && window.turnstile?.remove(widgetId);
+  }, [enabled, containerRef]);
+  return token;
+}
+
+export default function Login() {
   const navigate = useNavigate();
+  const location = useLocation();
+  const config = useAppConfig();
+  const [phone, setPhone] = useState("");
+  const [code, setCode] = useState("");
+  const [step, setStep] = useState("phone");
+  const [error, setError] = useState("");
+  const [info, setInfo] = useState(location.state?.message || "");
+  const [demoCode, setDemoCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [cooldown, setCooldown] = useState(0);
+  const captchaRef = useRef(null);
+  const captchaToken = useTurnstile(Boolean(config?.captchaEnabled), captchaRef);
+  const codeInput = useRef(null);
 
   useEffect(() => {
-    if (!turnstileSiteKey) return;
-
-    const mountWidget = () => {
-      if (!window.turnstile || !captchaRef.current || widgetIdRef.current !== null) return;
-      widgetIdRef.current = window.turnstile.render(captchaRef.current, {
-        sitekey: turnstileSiteKey,
-        callback: (token) => {
-          setCaptchaToken(token);
-        },
-        "expired-callback": () => {
-          setCaptchaToken("");
-          setMessage("CAPTCHA expired. Please complete it again.");
-        },
-        "error-callback": () => {
-          setCaptchaToken("");
-          setMessage("CAPTCHA failed to load. Refresh and try again.");
-        }
-      });
-      setIsCaptchaReady(true);
-    };
-
-    if (window.turnstile) {
-      mountWidget();
-      return;
-    }
-
-    const existingScript = document.querySelector('script[src="https://challenges.cloudflare.com/turnstile/v0/api.js"]');
-    if (existingScript) {
-      existingScript.addEventListener("load", mountWidget, { once: true });
-      return () => existingScript.removeEventListener("load", mountWidget);
-    }
-
-    const script = document.createElement("script");
-    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js";
-    script.async = true;
-    script.defer = true;
-    script.onload = mountWidget;
-    document.body.appendChild(script);
-
-    return () => {
-      script.onload = null;
-    };
-  }, [turnstileSiteKey]);
+    if (cooldown <= 0) return undefined;
+    const id = setTimeout(() => setCooldown((s) => s - 1), 1000);
+    return () => clearTimeout(id);
+  }, [cooldown]);
 
   useEffect(() => {
-    setOtpRequested(false);
-    setOtp("");
-  }, [phone]);
+    if (step === "code") codeInput.current?.focus();
+  }, [step]);
 
-  const sendOtp = async () => {
-    if (!captchaToken) {
-      setMessage("Complete CAPTCHA before sending OTP.");
-      return;
-    }
-
+  async function requestCode(event) {
+    event?.preventDefault();
+    setError("");
+    setInfo("");
+    setBusy(true);
     try {
-      setIsSendingOtp(true);
-      await api.post("/auth/send-otp", { phone, captchaToken });
-      setMessage(`OTP sent to ${phone}`);
-      setOtpRequested(true);
-      if (window.turnstile && widgetIdRef.current !== null) {
-        window.turnstile.reset(widgetIdRef.current);
-      }
-      setCaptchaToken("");
-    } catch (error) {
-      setMessage(error.response?.data?.message || "Failed to send OTP");
+      const { data } = await api.post("/auth/otp/request", { phone, ...(captchaToken && { captchaToken }) });
+      setStep("code");
+      setCooldown(data.resendAfterSeconds);
+      setDemoCode(data.demoCode || "");
+      setInfo(`We sent a 6-digit code to ${data.phoneHint}. It expires in ${Math.round(data.expiresInSeconds / 60)} minutes.`);
+    } catch (err) {
+      setError(errorMessage(err));
+      const retry = err?.response?.data?.error?.details?.retryAfterSeconds;
+      if (retry) setCooldown(retry);
     } finally {
-      setIsSendingOtp(false);
+      setBusy(false);
     }
-  };
+  }
 
-  const verifyOtp = async () => {
-    if (!otpRequested) {
-      setMessage("Please click Send OTP first.");
-      return;
-    }
-
+  async function verifyCode(event) {
+    event.preventDefault();
+    setError("");
+    setBusy(true);
     try {
-      const { data } = await api.post("/auth/verify-otp", { phone, otp });
+      const { data } = await api.post("/auth/otp/verify", { phone, code });
       signIn(data);
-      setBstId(data.bstId);
-      setMessage("Login successful");
-      navigate("/", { replace: true });
-    } catch (error) {
-      setMessage(error.response?.data?.message || "OTP verification failed");
+      navigate(location.state?.from || "/tickets", { replace: true });
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
     }
-  };
-
-  const isError = message.toLowerCase().includes("fail") || message.toLowerCase().includes("invalid");
-  const isPhoneValid = /^[6-9]\d{9}$/.test(phone);
-  const canSendOtp = isPhoneValid && Boolean(captchaToken) && !isSendingOtp;
+  }
 
   return (
-    <div className="login-wrap">
-      <div className="login-card login-card-compact">
-        <section className="login-form login-form-compact">
-          <div>
-            <div className="login-brand">
-              <span className="brand-mark login-brand-mark">
-                <BrandLogo />
+    <div style={{ maxWidth: 440, margin: "0 auto" }}>
+      <div className="page-header">
+        <h1>Sign in</h1>
+        <p>Use your mobile number. New numbers get an account and a ticket wallet automatically.</p>
+      </div>
+      <div className="card stack">
+        {info && <Alert tone="info">{info}</Alert>}
+        {error && <Alert tone="error">{error}</Alert>}
+
+        {step === "phone" ? (
+          <form onSubmit={requestCode} noValidate>
+            <div className="field">
+              <label htmlFor="phone">Mobile number</label>
+              <input
+                id="phone"
+                className="input"
+                inputMode="numeric"
+                autoComplete="tel-national"
+                placeholder="98765 43210"
+                maxLength={10}
+                value={phone}
+                onChange={(e) => setPhone(e.target.value.replace(/\D/g, ""))}
+                aria-describedby="phone-hint"
+                required
+              />
+              <span id="phone-hint" className="hint">
+                10-digit Indian mobile number
               </span>
-              <div className="brand-copy">
-                <span className="brand-name">BlockSeat</span>
-                <span className="brand-tag">Match Tickets</span>
-              </div>
             </div>
-            <h1 className="form-title login-title">Sign in</h1>
-            <p className="form-subtitle">Enter your phone number and OTP(111111) to continue.</p>
-          </div>
-
-          <div className="form-grid">
-            <input
-              className="input"
-              value={phone}
-              onChange={(e) => setPhone(e.target.value)}
-              placeholder="Phone number"
-            />
-            <button type="button" className="btn btn-secondary login-action" onClick={sendOtp} disabled={!canSendOtp}>
-              {isSendingOtp ? "Sending..." : "Send OTP"}
+            {config?.captchaEnabled && <div ref={captchaRef} style={{ marginBottom: "var(--space-4)" }} />}
+            <button type="submit" className="btn btn-primary btn-block" disabled={busy || phone.length !== 10 || cooldown > 0}>
+              {busy ? "Sending…" : cooldown > 0 ? `Try again in ${cooldown}s` : "Send code"}
             </button>
-
-            <div style={{ gridColumn: "1 / -1" }}>
-              {turnstileSiteKey ? (
-                <div ref={captchaRef} />
-              ) : (
-                <div className="alert error">CAPTCHA is not configured. Set VITE_TURNSTILE_SITE_KEY in frontend env.</div>
-              )}
-              {turnstileSiteKey && !isCaptchaReady && <p className="hint">Loading CAPTCHA...</p>}
+          </form>
+        ) : (
+          <form onSubmit={verifyCode} noValidate>
+            {demoCode && (
+              <Alert tone="warning">
+                Demo mode: SMS is disabled, so your code is <strong className="mono">{demoCode}</strong>.
+              </Alert>
+            )}
+            <div className="field">
+              <label htmlFor="code">6-digit code</label>
+              <input
+                id="code"
+                ref={codeInput}
+                className="input input-otp"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                value={code}
+                onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))}
+                aria-invalid={Boolean(error)}
+                required
+              />
             </div>
-
-            <input
-              className="input"
-              value={otp}
-              onChange={(e) => setOtp(e.target.value.slice(0, 6))}
-              placeholder="6-digit OTP"
-              disabled={!otpRequested}
-            />
-            <button type="button" className="btn btn-primary login-action" onClick={verifyOtp}>
-              Verify OTP
+            <button type="submit" className="btn btn-primary btn-block" disabled={busy || code.length !== 6}>
+              {busy ? "Verifying…" : "Verify and sign in"}
             </button>
-          </div>
-
-          {bstId ? <div className="alert success">Account verified. Redirecting you to bookings.</div> : null}
-          {message && <div className={`alert ${isError ? "error" : ""}`}>{message}</div>}
-        </section>
+            <div className="row-between" style={{ marginTop: "var(--space-3)" }}>
+              <button type="button" className="btn btn-ghost" onClick={() => setStep("phone")}>
+                Change number
+              </button>
+              <button type="button" className="btn btn-ghost" onClick={requestCode} disabled={busy || cooldown > 0}>
+                {cooldown > 0 ? `Resend in ${cooldown}s` : "Resend code"}
+              </button>
+            </div>
+          </form>
+        )}
       </div>
     </div>
   );
 }
-
-export default Login;
