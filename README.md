@@ -4,7 +4,25 @@ Event tickets as NFTs on Polygon, where the anti-scalping rules are enforced by 
 
 > **Credit.** BlockSeat was originally developed with **H M Ajay** and **BKS**. H M Ajay led the original repository and wrote the first contract, OTP login, Razorpay integration and deployment setup; BKS wrote the Redis waiting room and CAPTCHA check; H M Akshay wrote the validation, transaction-retry and test layer, the non-resellable seat flag and owner verification. That history is preserved in this repository.
 >
-> **This version adds** on-chain enforcement (OpenZeppelin 5 contract with per-event organizer roles, a basis-point resale cap, soulbound seats, operator-attested resale with seller signatures, burn on entry), payment-bound idempotent minting, a real OTP flow, gate-role authorization with server-signed rotating QR codes, a rebuilt frontend, 140 automated tests and CI.
+> **This version adds** on-chain enforcement (OpenZeppelin 5 contract with per-event organizer roles, a basis-point resale cap, soulbound seats, operator-attested resale with seller signatures, burn on entry), payment-bound idempotent minting, a real OTP flow, gate-role authorization with server-signed rotating QR codes, a rebuilt frontend, 147 automated tests and CI.
+
+## Live demo
+
+| | |
+|---|---|
+| Web app | https://blockseat-livid.vercel.app |
+| API | https://blockseat-api.onrender.com ([`/health`](https://blockseat-api.onrender.com/health), [`/ready`](https://blockseat-api.onrender.com/ready)) |
+| Contract (Polygon Amoy, chain 80002) | [`0x98Ded7785989E239B51f9F02D96c5Fe8e952F142`](https://amoy.polygonscan.com/address/0x98Ded7785989E239B51f9F02D96c5Fe8e952F142), source verified on [Sourcify](https://repo.sourcify.dev/80002/0x98Ded7785989E239B51f9F02D96c5Fe8e952F142) (exact match) |
+| Deployment record | [`blockchain/deployments/amoy.json`](blockchain/deployments/amoy.json) |
+
+**Demo mode, on purpose.** Everything runs on free tiers and test networks:
+
+- **Login codes are shown on screen** (`OTP_PROVIDER=demo`, no SMS account), so phone numbers are not verified. Every page says so. Staff accounts (admin, gate) never get an on-screen code; their code goes to the server log, which only the operator can read.
+- **Payments are Razorpay test mode.** No real money moves. Use a domestic test card such as `4386 2894 0766 0153`, any future expiry, any CVV, and any OTP on the test bank page. (`4111 1111 1111 1111` is treated as an international card and is declined unless the Razorpay account enables international payments.)
+- **One testnet wallet holds the admin, operator and gate roles.** A real deployment should use three separate keys (and a hardware or KMS-backed admin key); the contract and backend already support that (`OPERATOR_ADDRESS`, `GATE_ADDRESS`, `GATE_PRIVATE_KEY`).
+- **The API sleeps when idle** (Render free tier), so the first request after a while takes 30 to 60 seconds.
+
+Measured on the live deployment (Amoy, 72 gwei): a mint used 201,192 gas (about 0.0146 POL), a capped resale 175,051 gas and burn on entry 68,249 gas. A gate admission, including waiting for the burn transaction, took 6.6 s end to end; a second scan of the same code was refused in 0.5 s.
 
 ## Contents
 
@@ -27,7 +45,7 @@ Ticket scalpers buy seats in bulk and resell them at several times face value. M
 ## How it works
 
 1. **Sign in** with a phone number and a one-time code. A first login creates an account, a BST ID (for example `BST-2026-00001`) and a custodial wallet.
-2. **Buy.** Pick seats on the seat map. The server prices the order from its own seat records, holds the seats for 10 minutes and creates a Razorpay order. After Razorpay Checkout (test mode) succeeds, the server verifies the payment signature and the captured amount, then mints one token per seat. Minting is keyed by the order, so a retried confirmation or a Razorpay webhook never mints twice.
+2. **Buy.** Pick seats on the seat map. The server prices the order from its own seat records, holds the seats for 10 minutes and creates a Razorpay order. After Razorpay Checkout (test mode) succeeds, the browser sends Razorpay's signed result to the API, which verifies the signature, fetches the payment from Razorpay to check that it is captured and for the right amount, then mints one token per seat. Minting is keyed by the order, so a retried confirmation, the reconciler or a Razorpay webhook never mints twice. No webhook is required: if the buyer closes the tab after paying, or the chain is briefly unavailable, a background reconciler finds the captured payment and completes the order (or refunds it).
 3. **Show your ticket.** The ticket page fetches a QR token signed by the server that is valid for 30 seconds and refreshes it automatically. The browser holds no secret, so it cannot produce codes on its own, and screenshots expire.
 4. **Resell** (resellable seats only), either on the event's open market or as a private offer to a BST ID. The form shows the organizer's cap; the API refuses a higher price, and so does the contract. When a buyer pays, the server submits the seller's signed authorization and the payment reference to the contract, which moves the token.
 5. **Enter.** Gate staff scan the QR code. The API checks the token signature, the QR version (bumped on every resale), and that the on-chain owner matches its record, then calls `admitAndBurn`. A second scan is refused.
@@ -62,7 +80,7 @@ flowchart LR
   Services --> Redis
   Services --> Chain
   Services -- "orders, payment checks, refunds" --> RazorpayAPI
-  RazorpayAPI -- "payment.captured webhook" --> Routes
+  RazorpayAPI -. "payment.captured webhook (optional)" .-> Routes
   Services --> SMS
   Chain -- "operator and gate keys" --> Contract
 ```
@@ -119,6 +137,8 @@ Be precise about what is and is not trustless here.
 - **hold users' keys.** Wallets are custodial. Keys are generated per user and encrypted with AES-256-GCM; the server decrypts a key only to sign a resale authorization after the owner asks for a listing. Because the server holds both the owner's key and the operator key, owner consent is, in practice, enforced by the server today. The contract is written so that self-custodied wallets (EOA or ERC-1271) work without changes;
 - **mint only after payment**, and only to the buyer's wallet. Nothing on-chain links a mint to a payment.
 
+In the live demo one wallet holds the admin, operator and gate roles, so whoever holds that key controls everything above. Splitting the roles across separate keys limits what a leaked operator or gate key can do (a gate key can only burn; an operator key cannot grant roles).
+
 Moving payment on-chain (a payable or stablecoin escrow in `resell`) would remove the first assumption; non-custodial wallets would remove the second. Both are listed under [Limitations](#limitations).
 
 ## API
@@ -141,7 +161,7 @@ All errors use one shape: `{ "error": { "code", "message", "details?" }, "reques
 | `POST /resale/listings/:id/order`, `POST /resale/listings/:id/confirm` | JWT (+ waiting-room pass) | Reserve and pay; settle on-chain |
 | `POST /gate/admit` | JWT + `gate` role | Verify QR, check on-chain owner, burn |
 | `POST /admin/events`, `POST /admin/roles`, `GET /admin/staff`, `GET /admin/orders/attention` | JWT + `admin` role | Schedule events, manage staff, see orders that need follow-up |
-| `POST /webhooks/razorpay` | HMAC signature | Completes purchases if the buyer closes the browser |
+| `POST /webhooks/razorpay` | HMAC signature | Optional: confirms purchases faster than the reconciler when the buyer closes the browser |
 
 **Security measures:** configuration validated at startup with no secret defaults (the process exits listing every missing or weak variable, and refuses to reuse a secret for two purposes); OTP codes from `crypto.randomInt`, stored only as an HMAC, 5-minute expiry, 5 attempts counted atomically, single use, 30-second resend cooldown and 5 codes per phone per hour, plus IP and phone rate limits; JWTs pinned to HS256 with issuer and audience, roles read from the database on every request; helmet headers; CORS allowlist; timing-safe signature comparisons; seat holds and listing reservations claimed with atomic conditional updates; unique indexes on seat per event, token id, payment id and one active listing per ticket; pino structured logs with request ids and redaction of tokens and keys.
 
@@ -188,7 +208,7 @@ Backend (`backend/.env`, validated by `backend/config/env.js`):
 | `NODE_ENV` | no | `development`, `test` or `production` |
 | `PORT` | no | Default 5000 |
 | `CORS_ORIGINS` | yes | Comma-separated allowed browser origins |
-| `TRUST_PROXY_HOPS` | no | Proxies in front of the API (1 on Render) |
+| `TRUST_PROXY_HOPS` | no | Proxies in front of the API, so rate limits key on the real client IP. **3 on Render** (Cloudflare, then two Render proxies), measured by logging `req.ip` with a spoofed `X-Forwarded-For`: 1 and 2 gave internal or Cloudflare addresses, 3 gave the client's address and ignored the spoofed entry |
 | `MONGO_URI` | yes | `mongodb://` or `mongodb+srv://` URI |
 | `JWT_SECRET`, `QR_TOKEN_SECRET`, `QUEUE_PASS_SECRET`, `OTP_HMAC_SECRET` | yes | 32+ characters each, all different |
 | `WALLET_ENCRYPTION_KEY` | yes | 64 hex characters (AES-256 key for custodial keys) |
@@ -202,8 +222,9 @@ Backend (`backend/.env`, validated by `backend/config/env.js`):
 | `GATE_PRIVATE_KEY` | no | Key with `GATE_ROLE`; defaults to the operator key |
 | `BLOCK_EXPLORER_URL` | no | For transaction links, e.g. `https://amoy.polygonscan.com` |
 | `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` | yes | Razorpay test keys |
-| `RAZORPAY_WEBHOOK_SECRET` | no | Enables `POST /webhooks/razorpay` (`payment.captured`) |
+| `RAZORPAY_WEBHOOK_SECRET` | no | Enables `POST /webhooks/razorpay` (`payment.captured`). Not needed for purchases to complete |
 | `SEAT_HOLD_MINUTES` | no | 2 to 30, default 10 |
+| `RECONCILE_INTERVAL_SECONDS` | no | How often the reconciler looks for paid but unfulfilled orders and resales; default 60, 0 disables |
 | `REDIS_URL` | no | Shared waiting room; in-memory when unset |
 | `CAPTCHA_ENABLED`, `TURNSTILE_SECRET_KEY` | no | Cloudflare Turnstile on OTP requests |
 
@@ -218,26 +239,28 @@ Contracts (`blockchain/.env`): `AMOY_RPC_URL`, `DEPLOYER_PRIVATE_KEY`, `OPERATOR
 | Contract | `cd blockchain && npx hardhat test` | 56 | Cap enforcement at and above the limit, organizer-only policy changes, soulbound seats, `transferFrom` and both `safeTransferFrom` overloads blocked for every caller, approvals disabled, seller signatures (wrong signer, wrong price, replay, expiry, buyer-specific, revocation, ERC-1271), payment-reference reuse, wallet limits, double entry, role checks; plus 6 tests that run the backend's chain service against the deployed contract |
 | Contract coverage | `npx hardhat coverage` | | 100% statements, functions and lines; 96.67% branches |
 | Gas | `REPORT_GAS=true npx hardhat test` | | Writes `gas-report.txt` |
-| API | `cd backend && npm test` | 84 | Jest + supertest on mongodb-memory-server with an in-memory chain that verifies the seller's EIP-712 signature and a fake Razorpay client under the real payment code |
+| API | `cd backend && npm test` | 91 | Jest + supertest on mongodb-memory-server with an in-memory chain that verifies the seller's EIP-712 signature and a fake Razorpay client under the real payment code |
 
-The API tests are written to catch the problems found in the original code: the hard-coded OTP `111111` is rejected; codes are single-use, expire, and lock after 5 attempts; a forged payment signature or a wrong captured amount mints nothing; client-supplied prices and token ids are ignored; confirming twice and a webhook redelivery mint once; non-resellable seats cannot be listed through the API; prices above the cap are refused before payment; `/gate/admit` needs the gate role; QR codes from a previous owner, expired or forged codes, and simultaneous double scans are rejected; the old debug and unauthenticated burn endpoints are gone. `npm run test:coverage` reports 80% line coverage for the API (the chain service is covered by the contract-side integration test instead).
+The API tests are written to catch the problems found in the original code: the hard-coded OTP `111111` is rejected; codes are single-use, expire, and lock after 5 attempts; a forged payment signature or a wrong captured amount mints nothing; client-supplied prices and token ids are ignored; confirming twice and a webhook redelivery mint once; a paid order completes without any webhook when the browser never confirms, and a failed fulfilment is retried by the reconciler; a resale payment that loses the race for a listing is refunded; staff accounts never get an on-screen demo code; per-IP rate limits ignore spoofed `X-Forwarded-For` entries; non-resellable seats cannot be listed through the API; prices above the cap are refused before payment; `/gate/admit` needs the gate role; QR codes from a previous owner, expired or forged codes, and simultaneous double scans are rejected; the old debug and unauthenticated burn endpoints are gone. `npm run test:coverage` reports 80% line coverage for the API (the chain service is covered by the contract-side integration test instead).
 
 CI runs all of this on every pull request, checks that the ABI committed in `backend/chain/` matches the compiled contract, and builds the frontend.
 
 ## Deployment
 
-Nothing in this version is deployed yet. These are the steps; none of them are automated.
+The live demo (see the top of this page) was deployed with these steps. None of them are automated.
 
 1. **Contract on Polygon Amoy.** Create a new deployer wallet and fund it with Amoy POL from a faucet (testnet gas is not free; deployment uses about 3M gas plus two role grants). Create separate operator and gate wallets and fund the operator, which pays for every mint, resale and event. Then:
    ```bash
    cd blockchain
    # .env: AMOY_RPC_URL, DEPLOYER_PRIVATE_KEY, OPERATOR_ADDRESS, GATE_ADDRESS
    npx hardhat run scripts/deploy.js --network amoy      # writes deployments/amoy.json
-   npx hardhat verify --network amoy <address> <deployer address>   # optional, needs POLYGONSCAN_API_KEY
+   node scripts/verify-sourcify.js amoy    # free source verification on Sourcify, no API key
+   npx hardhat verify --network amoy <address> <deployer address>   # optional Polygonscan verification, needs POLYGONSCAN_API_KEY
    ```
+   The live contract cost about 0.22 POL to deploy at 72 gwei (2,957,755 gas), and `npm run seed` (three events) about 0.02 POL.
 2. **Database.** Create a MongoDB Atlas cluster and database user; use its `mongodb+srv://` URI as `MONGO_URI`. Indexes are created on startup.
 3. **API on Render.** Create a web service from `render.yaml` (root directory `backend`, health check `/ready`). Set every variable from the table: `CHAIN_ID=80002`, the Amoy RPC URL, the contract address, the operator and gate private keys, Razorpay test keys, freshly generated secrets, `CORS_ORIGINS` set to the frontend URL, and `OTP_PROVIDER` (`twilio` for real SMS, or `demo`, which the UI labels on every page). Run `npm run seed` once from a shell with the same environment if you want demo events, or create events from the Organizer page.
-4. **Razorpay webhook.** In the Razorpay dashboard (test mode), add `https://<api-host>/webhooks/razorpay` for `payment.captured` and set `RAZORPAY_WEBHOOK_SECRET`.
+4. **Razorpay webhook (optional).** Purchases complete without it. To confirm them faster when a buyer closes the tab, add in the Razorpay dashboard (test mode) `https://<api-host>/webhooks/razorpay` for `payment.captured` and set `RAZORPAY_WEBHOOK_SECRET`.
 5. **Frontend on Vercel.** Import the repository with **root directory `frontend`**, framework Vite, and set `VITE_API_BASE_URL` to the API URL. `frontend/vercel.json` rewrites routes to the SPA.
 
 ## Limitations
@@ -245,8 +268,10 @@ Nothing in this version is deployed yet. These are the steps; none of them are a
 - **Payment is off-chain and operator-attested.** The contract checks the recorded price, not the money that moved (see [Trust model](#trust-model)). Seller payouts for resales are recorded but not disbursed; that would need Razorpay Route or an on-chain escrow.
 - **Custodial wallets.** The server holds every user's key. There is no key export or self-custody flow yet, although the contract supports self-custodied owners.
 - **Single-instance transaction sending.** Nonces are serialized per signer inside one process. Running several API instances against the same operator key would need a shared nonce manager or a job queue.
-- **Chain and database are not atomic.** A mint can succeed and the process can crash before the database is updated. Retries are safe (the chain service checks on-chain state before resending and the contract rejects duplicates), but there is no background reconciler; failed orders and failed refunds are listed at `GET /admin/orders/attention` for manual follow-up.
+- **Chain and database are not atomic.** A mint can succeed and the process can crash before the database is updated. Retries are safe (the chain service checks on-chain state before resending and the contract rejects duplicates), and the reconciler retries paid orders and resales for 24 hours. Orders that still fail and failed refunds are listed at `GET /admin/orders/attention` for manual follow-up.
 - **Token ids come from a MongoDB counter.** Reusing a contract with a fresh database would collide with existing token ids; deploy a new contract with a new database.
 - **Demo OTP mode does not verify phone ownership.** It exists so a portfolio deployment can run without an SMS account and is labelled on every page. The Twilio adapter is unit-tested against a mocked HTTP API, not against a live Twilio account.
+- **The demo operator wallet pays every mint, resale and burn.** Anyone can sign in and buy test tickets, so the testnet POL can be drained; top it up from an Amoy faucet. Production would add per-account purchase limits and separate funded keys.
+- **Vercel tracks the old `main` branch for production.** The live frontend was deployed from `canonical-main` explicitly; set the project's production branch to `canonical-main` so pushes deploy automatically.
 - **Rotating QR codes stop screenshots, not live sharing.** A holder could show their live screen to someone else; burn-on-entry still limits that to one entry.
 - **Old data is not migrated.** Wallet keys use a new encryption format and seats live in their own collection, so this version starts from an empty database.

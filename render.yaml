@@ -14,8 +14,9 @@ services:
         value: 22
       - key: NODE_ENV
         value: production
+      # Cloudflare, then two Render proxies (measured from logged req.ip with a spoofed X-Forwarded-For).
       - key: TRUST_PROXY_HOPS
-        value: 1
+        value: 3
       - key: CORS_ORIGINS
         sync: false
       - key: MONGO_URI
