@@ -32,8 +32,8 @@ async function main() {
   const receipt = await contract.deploymentTransaction().wait();
   const address = await contract.getAddress();
 
-  await (await contract.grantRole(await contract.OPERATOR_ROLE(), operator)).wait();
-  await (await contract.grantRole(await contract.GATE_ROLE(), gate)).wait();
+  const grantOperator = await (await contract.grantRole(await contract.OPERATOR_ROLE(), operator)).wait();
+  const grantGate = await (await contract.grantRole(await contract.GATE_ROLE(), gate)).wait();
 
   const { chainId } = await hre.ethers.provider.getNetwork();
   const record = {
@@ -45,6 +45,7 @@ async function main() {
     admin: deployer.address,
     operator,
     gate,
+    roleGrantTransactions: { operator: grantOperator.hash, gate: grantGate.hash },
     deployedAt: new Date().toISOString(),
   };
 
