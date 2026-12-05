@@ -1,0 +1,15 @@
+{
+  "network": "amoy",
+  "chainId": 80002,
+  "address": "0x98Ded7785989E239B51f9F02D96c5Fe8e952F142",
+  "deploymentBlock": 54674890,
+  "transactionHash": "0xd98b907e3746ee275e6310e0a36c7ed843eaa16f2004badee73f0c6afb80354f",
+  "admin": "0x924071D1aEb62E8B9196602cc2867DfbaDAC57EF",
+  "operator": "0x924071D1aEb62E8B9196602cc2867DfbaDAC57EF",
+  "gate": "0x924071D1aEb62E8B9196602cc2867DfbaDAC57EF",
+  "roleGrantTransactions": {
+    "operator": "0xf97b65853b2bd67fe3e83b9962a8d39266fd67fae27cbbb6bb41366313869bce",
+    "gate": "0x86931196838a8ded91dd672376482b624eda5502e17de79ac522ba09e991483f"
+  },
+  "deployedAt": "2026-12-05T19:08:40.309Z"
+}
