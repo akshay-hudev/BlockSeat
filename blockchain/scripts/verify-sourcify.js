@@ -30,6 +30,10 @@ async function main() {
     }),
   });
   const body = await submit.json();
+  if (body.customCode === "already_verified") {
+    console.log(`Already verified: https://repo.sourcify.dev/${deployment.chainId}/${deployment.address}`);
+    return;
+  }
   if (!submit.ok) throw new Error(`Sourcify rejected the request (${submit.status}): ${JSON.stringify(body)}`);
 
   for (let i = 0; i < 20; i += 1) {
