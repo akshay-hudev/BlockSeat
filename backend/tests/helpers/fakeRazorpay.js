@@ -18,6 +18,7 @@ function createFakeRazorpay() {
         orders.set(order.id, order);
         return order;
       },
+      fetchPayments: async (orderId) => ({ items: [...payments.values()].filter((p) => p.order_id === orderId) }),
     },
     payments: {
       fetch: async (id) => {

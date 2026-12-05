@@ -53,6 +53,7 @@ const schema = z
     RAZORPAY_WEBHOOK_SECRET: z.string().min(8).optional(),
 
     SEAT_HOLD_MINUTES: z.coerce.number().int().min(2).max(30).default(10),
+    RECONCILE_INTERVAL_SECONDS: z.coerce.number().int().min(0).max(3600).default(60),
     REDIS_URL: z
       .string()
       .regex(/^rediss?:\/\//, "must be a redis:// or rediss:// URL")
@@ -136,6 +137,7 @@ function loadConfig(env = process.env) {
       webhookSecret: e.RAZORPAY_WEBHOOK_SECRET,
     },
     seatHoldMinutes: e.SEAT_HOLD_MINUTES,
+    reconcileIntervalMs: e.RECONCILE_INTERVAL_SECONDS * 1000,
     captchaEnabled: e.CAPTCHA_ENABLED,
   });
 }

@@ -170,6 +170,20 @@ describe("purchase", () => {
     expect((await Ticket.findOne({ tokenId: 1 }).lean()).ownerBstId).toBe(seller.bstId);
   });
 
+  it("refunds a payment that lost the race for a listing to another payment", async () => {
+    const created = await list(seller, { tokenId: 1, price: 9000 }).expect(201);
+    const { orderId, paymentId } = await purchase(buyer, created.body.listing.id);
+    await Listing.updateOne({ _id: created.body.listing.id }, { $set: { status: "paid", paymentId: "pay_someone_else" } });
+    const res = await h.api
+      .post(`/resale/listings/${created.body.listing.id}/confirm`)
+      .set(buyer.auth)
+      .send(h.checkoutResult(orderId, paymentId))
+      .expect(409);
+    expect(res.body.error.code).toBe("LISTING_UNAVAILABLE");
+    expect(h.razorpay.refunds.map((r) => r.paymentId)).toContain(paymentId);
+    expect(h.chain.callsTo("resell")).toHaveLength(0);
+  });
+
   it("keeps a paid resale retryable when the chain is unavailable", async () => {
     const created = await list(seller, { tokenId: 1, price: 9000 }).expect(201);
     const { orderId, paymentId } = await purchase(buyer, created.body.listing.id);

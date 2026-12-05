@@ -21,12 +21,17 @@ const { connectDB, disconnectDB } = require("./config/db");
 const { createApp } = require("./app");
 const { createChainService } = require("./services/chain");
 const { createPaymentService } = require("./services/payments");
+const { createReconciler } = require("./services/reconciler");
 
 async function main() {
   await connectDB(config.mongoUri);
   const chain = createChainService(config.chain);
   const payments = createPaymentService(config.razorpay);
   const app = createApp({ config, chain, payments });
+
+  const { orders, resale } = app.locals.deps;
+  const reconciler = createReconciler({ orders, resale, payments, logger, intervalMs: config.reconcileIntervalMs });
+  reconciler.start();
 
   if (config.otp.provider === "demo") {
     logger.warn("OTP_PROVIDER=demo: login codes are shown in the browser and phone ownership is NOT verified");
@@ -38,6 +43,7 @@ async function main() {
 
   const shutdown = (signal) => {
     logger.info({ signal }, "shutting down");
+    reconciler.stop();
     server.close(async () => {
       await disconnectDB();
       process.exit(0);

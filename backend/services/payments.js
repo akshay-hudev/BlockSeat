@@ -45,6 +45,13 @@ function createPaymentService({ keyId, keySecret, webhookSecret }, client = new 
       return payment.status === "captured" ? { ok: true } : { ok: false, reason: `payment is ${payment.status}` };
     },
 
+    /** Id of a captured (or authorized) payment on the order, if the buyer paid; otherwise null. */
+    async findCapturedPayment(orderId) {
+      const { items = [] } = await client.orders.fetchPayments(orderId);
+      const paid = items.find((payment) => payment.status === "captured" || payment.status === "authorized");
+      return paid ? paid.id : null;
+    },
+
     async refund({ paymentId, amountPaise, notes }) {
       const refund = await client.payments.refund(paymentId, { amount: amountPaise, notes });
       return { id: refund.id, amountPaise };

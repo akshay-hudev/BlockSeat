@@ -216,7 +216,16 @@ function createResaleService({ chain, payments, wallets }) {
       );
       listing = await Listing.findById(listingId).lean();
     }
-    if (listing.paymentId !== paymentId) throw errors.conflict("Listing was paid with a different payment", undefined, "PAYMENT_MISMATCH");
+    if (listing.paymentId !== paymentId) {
+      // Another buyer took over the lapsed reservation between our checks, or paid first. This
+      // payment is not attached to the listing, so it must not be kept.
+      const refundId = await refundPayment(paymentId, listing.pricePaise, listing._id);
+      throw errors.conflict(
+        refundId ? "This listing is no longer available; your payment has been refunded" : "This listing is no longer available",
+        { refunded: Boolean(refundId) },
+        "LISTING_UNAVAILABLE"
+      );
+    }
 
     const buyer = await User.findOne({ bstId: listing.reservedBy }).lean();
     let txHash = null;
